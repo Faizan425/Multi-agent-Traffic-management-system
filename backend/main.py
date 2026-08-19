@@ -126,6 +126,15 @@ RESERVATION_MAX_REROUTES = read_positive_int_env("RESERVATION_MAX_REROUTES", 3)
 RESERVATION_CONFLICT_DELAY_SECONDS = read_positive_int_env(
     "RESERVATION_CONFLICT_DELAY_SECONDS", 4
 )
+# Civilian routing is deliberately calculated on a request-local graph.  These
+# constants therefore cannot alter the emergency A* costs or the MQTT-driven
+# signal controller.  ``40`` matches the simulator's bounded queue capacity.
+CIVILIAN_BPR_BASE_TIME_SECONDS = 6.0
+CIVILIAN_MAX_CAPACITY = 40
+CIVILIAN_BPR_ALPHA = 0.15
+CIVILIAN_BPR_BETA = 4
+CIVILIAN_RESERVATION_LOOKAHEAD_SECONDS = 60
+CIVILIAN_RESERVATION_PENALTY_SECONDS = 500.0
 if RESERVATION_WINDOW_SECONDS > RESERVATION_HORIZON_SECONDS:
     raise ValueError("RESERVATION_WINDOW_SECONDS cannot exceed RESERVATION_HORIZON_SECONDS.")
 if RESERVATION_LEAD_SECONDS >= RESERVATION_HORIZON_SECONDS:
@@ -254,6 +263,20 @@ class TrafficGraphService:
         self.preempted_from_directions: dict[int, str | None] = {
             node: None for node in range(NODE_COUNT)
         }
+        # Q-learning telemetry is optional and diagnostic-only.  It is kept
+        # completely separate from routing/signal control so legacy edge
+        # agents that do not publish these fields remain valid publishers.
+        self.q_learning_enabled = {node: False for node in range(NODE_COUNT)}
+        self.q_learning_states: dict[int, str | None] = {
+            node: None for node in range(NODE_COUNT)
+        }
+        self.q_learning_last_actions: dict[int, str | None] = {
+            node: None for node in range(NODE_COUNT)
+        }
+        self.q_learning_last_rewards: dict[int, float | None] = {
+            node: None for node in range(NODE_COUNT)
+        }
+        self.q_learning_updates = {node: 0 for node in range(NODE_COUNT)}
         # Per-node heartbeats let the orchestrator isolate one silent
         # intersection instead of treating the entire city as an opaque feed.
         self.DEAD_NODE_TIMEOUT = 10.0
@@ -416,6 +439,68 @@ class TrafficGraphService:
             raise ValueError(f"node {node} reservation_control_ready must be a boolean")
         return ready
 
+    @staticmethod
+    def _q_learning_details(
+        record: dict[str, Any], node: int
+    ) -> tuple[bool, str | None, str | None, float | None, int]:
+        """Validate optional learner diagnostics while accepting legacy telemetry.
+
+        The edge agent publishes all five fields together when Q-learning is
+        enabled.  A missing field has a safe, neutral default so pre-upgrade
+        intersection agents continue to work without any payload changes.
+        """
+        enabled = record.get("q_learning_enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"node {node} q_learning_enabled must be a boolean")
+
+        state = record.get("q_learning_state")
+        valid_states = {
+            f"NS_{north_south}|EW_{east_west}|GREEN_{axis}"
+            for north_south in ("LOW", "MEDIUM", "HIGH")
+            for east_west in ("LOW", "MEDIUM", "HIGH")
+            for axis in ("NS", "EW")
+        }
+        if state is not None and (
+            not isinstance(state, str) or state not in valid_states
+        ):
+            raise ValueError(f"node {node} has an invalid q_learning_state")
+
+        action = record.get("q_learning_last_action")
+        if action is not None and (
+            not isinstance(action, str) or action not in {"HOLD", "SWITCH"}
+        ):
+            raise ValueError(f"node {node} has an invalid q_learning_last_action")
+
+        raw_reward = record.get("q_learning_last_reward")
+        if raw_reward is None:
+            reward = None
+        else:
+            if isinstance(raw_reward, bool):
+                raise ValueError(f"node {node} has an invalid q_learning_last_reward")
+            try:
+                reward = float(raw_reward)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"node {node} has an invalid q_learning_last_reward") from exc
+            # The defined objective is ``-total_queue``; zero is valid when
+            # the local queue clears completely.
+            if not math.isfinite(reward) or reward > 0:
+                raise ValueError(f"node {node} has an invalid q_learning_last_reward")
+
+        raw_updates = record.get("q_learning_updates", 0)
+        if isinstance(raw_updates, bool):
+            raise ValueError(f"node {node} has an invalid q_learning_updates")
+        try:
+            updates = int(raw_updates)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"node {node} has an invalid q_learning_updates") from exc
+        if (
+            isinstance(raw_updates, float)
+            and (not math.isfinite(raw_updates) or raw_updates != updates)
+        ) or updates < 0:
+            raise ValueError(f"node {node} has an invalid q_learning_updates")
+
+        return enabled, state, action, reward, updates
+
     def _apply_prediction_locked(self, observation: torch.Tensor) -> None:
         """Run STGNN inference and update directed road costs while holding the lock."""
         with torch.no_grad():
@@ -481,7 +566,7 @@ class TrafficGraphService:
             int,
             tuple[
                 int, float, str, str, int, bool, str | None, str | None, int, int | None,
-                str | None, str | None, bool,
+                str | None, str | None, bool, bool, str | None, str | None, float | None, int,
             ],
         ] = {}
         source_ticks: set[int] = set()
@@ -526,6 +611,13 @@ class TrafficGraphService:
                     preempted_from_direction,
                 ) = self._preemption_details(record, node)
                 reservation_control_ready = self._reservation_control_ready(record, node)
+                (
+                    q_learning_enabled,
+                    q_learning_state,
+                    q_learning_last_action,
+                    q_learning_last_reward,
+                    q_learning_updates,
+                ) = self._q_learning_details(record, node)
                 control_ready_values.add(reservation_control_ready)
                 incoming_nodes.add(node)
                 parsed[node] = (
@@ -542,6 +634,11 @@ class TrafficGraphService:
                     preempted_from_phase,
                     preempted_from_direction,
                     reservation_control_ready,
+                    q_learning_enabled,
+                    q_learning_state,
+                    q_learning_last_action,
+                    q_learning_last_reward,
+                    q_learning_updates,
                 )
                 try:
                     if "simulation_tick" in record:
@@ -584,6 +681,11 @@ class TrafficGraphService:
                     preempted_from_phase,
                     preempted_from_direction,
                     reservation_control_ready,
+                    q_learning_enabled,
+                    q_learning_state,
+                    q_learning_last_action,
+                    q_learning_last_reward,
+                    q_learning_updates,
                 ),
             ) in parsed.items():
                 self.queue_lengths[node] = queue_length
@@ -598,6 +700,11 @@ class TrafficGraphService:
                 self.reservation_end_times[node] = reservation_end_time
                 self.preempted_from_phases[node] = preempted_from_phase
                 self.preempted_from_directions[node] = preempted_from_direction
+                self.q_learning_enabled[node] = q_learning_enabled
+                self.q_learning_states[node] = q_learning_state
+                self.q_learning_last_actions[node] = q_learning_last_action
+                self.q_learning_last_rewards[node] = q_learning_last_reward
+                self.q_learning_updates[node] = q_learning_updates
             self.reservation_control_ready = next(
                 iter(control_ready_values), self.reservation_control_ready
             )
@@ -695,6 +802,11 @@ class TrafficGraphService:
                     "reservation_end_time": self.reservation_end_times[node],
                     "preempted_from_phase": self.preempted_from_phases[node],
                     "preempted_from_direction": self.preempted_from_directions[node],
+                    "q_learning_enabled": self.q_learning_enabled[node],
+                    "q_learning_state": self.q_learning_states[node],
+                    "q_learning_last_action": self.q_learning_last_actions[node],
+                    "q_learning_last_reward": self.q_learning_last_rewards[node],
+                    "q_learning_updates": self.q_learning_updates[node],
                     "offline": node in offline_nodes,
                     # A neutral node is more honest than a green one before
                     # the first simulator snapshot has arrived.
@@ -850,6 +962,100 @@ class TrafficGraphService:
                 "excluded_nodes": sorted(blocked_nodes),
                 "generated_at": self._iso_timestamp(time.time()),
             }
+
+    def find_civilian_route(
+        self,
+        start: int,
+        end: int,
+        *,
+        reserved_nodes: set[int],
+    ) -> list[int]:
+        """Return a civilian A* path without changing emergency-route state.
+
+        BPR costs are intentionally built on a fresh, request-local graph.
+        The live ``self.graph`` continues to contain the signal-aware weights
+        used by the EV/reservation workflow, so asking for a civilian route
+        can never distort priority routing or MQTT traffic control.
+
+        A queue belongs to the source intersection because it represents the
+        vehicles waiting to discharge onto each of that node's outgoing links.
+        A temporary penalty is applied only to *incoming* roads of currently
+        reserved nodes, encouraging ordinary traffic to give an approaching EV
+        a clear junction.
+        """
+        if start not in self.graph or end not in self.graph:
+            raise ValueError("Intersection IDs must be integers from 0 through 24.")
+
+        with self.lock:
+            age = self._traffic_age_locked()
+            if self.last_update_at is None or age is None or age > TRAFFIC_STALE_AFTER_SECONDS:
+                raise TrafficUnavailableError(
+                    "Live traffic telemetry is unavailable or stale; start intersection_agent.py "
+                    "and wait for a fresh MQTT snapshot."
+                )
+
+            # Keep graph-surgery behaviour consistent with EV A*, while
+            # ensuring failed nodes are completely absent from the temporary
+            # civilian graph rather than merely carrying an infinite weight.
+            self._prune_dead_nodes()
+            offline_nodes = self._dead_nodes_locked()
+            if start in offline_nodes or end in offline_nodes:
+                raise ValueError("Current location or destination intersection is offline.")
+
+            routing_graph = nx.DiGraph()
+            routing_graph.add_nodes_from(
+                node for node in self.graph.nodes if node not in offline_nodes
+            )
+
+            for source, destination in self.graph.edges:
+                if source in offline_nodes or destination in offline_nodes:
+                    continue
+
+                # The queue is bounded by validation, but clamping here makes
+                # this route calculation robust if a future source changes its
+                # telemetry representation.
+                queue_length = max(
+                    0,
+                    min(CIVILIAN_MAX_CAPACITY, self.queue_lengths[source]),
+                )
+                volume_capacity_ratio = queue_length / CIVILIAN_MAX_CAPACITY
+                bpr_travel_time = CIVILIAN_BPR_BASE_TIME_SECONDS * (
+                    1.0
+                    + CIVILIAN_BPR_ALPHA
+                    * (volume_capacity_ratio ** CIVILIAN_BPR_BETA)
+                )
+                reservation_penalty = (
+                    CIVILIAN_RESERVATION_PENALTY_SECONDS
+                    if destination in reserved_nodes
+                    else 0.0
+                )
+                routing_graph.add_edge(
+                    source,
+                    destination,
+                    weight=bpr_travel_time + reservation_penalty,
+                )
+
+            def manhattan_distance(left: int, right: int) -> float:
+                left_row, left_column = divmod(left, GRID_SIZE)
+                right_row, right_column = divmod(right, GRID_SIZE)
+                # BPR travel time is never lower than its six-second free-flow
+                # base, so this is admissible for A*.
+                return CIVILIAN_BPR_BASE_TIME_SECONDS * (
+                    abs(left_row - right_row) + abs(left_column - right_column)
+                )
+
+            try:
+                return nx.astar_path(
+                    routing_graph,
+                    start,
+                    end,
+                    heuristic=manhattan_distance,
+                    weight="weight",
+                )
+            except nx.NetworkXNoPath as exc:
+                raise nx.NetworkXNoPath(
+                    "No valid civilian path exists (network partitioned)."
+                ) from exc
 
 
 class ReservationError(RuntimeError):
@@ -1153,6 +1359,28 @@ class ReservationCoordinator:
     def store_active(self, ev_id: str, grants: list[ReservationGrant]) -> None:
         with self.lock:
             self._active_by_ev[ev_id] = grants
+
+    def active_nodes_within(self, lookahead_seconds: int) -> set[int]:
+        """Return intersections occupied by an EV now or in the near future.
+
+        This is a read-only snapshot for civilian load balancing.  The edge
+        agents remain the FCFS source of truth; this method merely avoids
+        sending normal traffic toward a booking already granted by them.
+        """
+        if lookahead_seconds <= 0:
+            raise ValueError("Reservation lookahead must be positive.")
+
+        now = int(time.time())
+        horizon_end = now + lookahead_seconds
+        with self.lock:
+            return {
+                grant.request.node
+                for grants in self._active_by_ev.values()
+                for grant in grants
+                if grant.acknowledgement.granted
+                and grant.acknowledgement.start_time <= horizon_end
+                and grant.acknowledgement.start_time + grant.acknowledgement.duration > now
+            }
 
     def status(self) -> dict[str, Any]:
         with self.lock:
@@ -1844,6 +2072,35 @@ async def restore_node_from_blackout(
     try:
         return traffic_graph.set_manual_offline(node, offline=False)
     except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/route/civilian", response_model=list[int])
+async def route_civilian_vehicle(
+    start_node: int,
+    end_node: int,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> list[int]:
+    """Return a normal-traffic route that yields to near-term EV bookings.
+
+    This administrator-facing planning tool is observational: it creates no
+    reservation, publishes no MQTT command, and leaves the shared EV graph
+    weights untouched.  The successful response is intentionally a plain JSON
+    array of node IDs, for example ``[0, 1, 6, 11]``.
+    """
+    require_admin(current_user)
+    try:
+        reserved_nodes = reservation_coordinator.active_nodes_within(
+            CIVILIAN_RESERVATION_LOOKAHEAD_SECONDS
+        )
+        return traffic_graph.find_civilian_route(
+            start_node,
+            end_node,
+            reserved_nodes=reserved_nodes,
+        )
+    except TrafficUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ValueError, nx.NetworkXNoPath) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 

@@ -13,6 +13,9 @@ inspected without subscribing to MQTT:
   (default: ``5``; use ``0`` to disable the snapshot logs).
 * ``SIMULATION_LOG_JSON=1`` additionally prints the complete JSON snapshot in
   the same shape sent to MQTT.  It is deliberately opt-in because it is noisy.
+* ``Q_LEARNING_ENABLED=1`` enables the optional, in-memory adaptive signal
+  policy.  It is off by default so a normal deployment retains the established
+  fixed-timer signal behaviour.
 """
 
 from __future__ import annotations
@@ -78,6 +81,10 @@ SIMULATION_LOG_INTERVAL_TICKS = read_non_negative_int_env(
     "SIMULATION_LOG_INTERVAL_TICKS", 5
 )
 SIMULATION_LOG_JSON = read_bool_env("SIMULATION_LOG_JSON")
+# Keep the established phase cycle as the production-safe default.  Operators
+# can explicitly enable the experimental adaptive layer after verifying it in
+# their local simulation; it never persists a Q-table to disk.
+Q_LEARNING_ENABLED = read_bool_env("Q_LEARNING_ENABLED")
 
 # A simulation iteration represents one second.  Green phases release a small
 # platoon of vehicles; yellow permits only one final vehicle to clear.
@@ -86,6 +93,16 @@ YELLOW_DURATION_TICKS = 3
 DISCHARGE_RATE = 3
 YELLOW_DISCHARGE_RATE = 1
 MAX_QUEUE_LENGTH = 40
+
+# The Q-learning layer is deliberately conservative.  It may request an
+# *early* normal-cycle transition only after a green has been visible for this
+# many ticks; the TrafficLight still inserts its existing yellow clearance.
+# This keeps exploratory actions from producing unsafe instantaneous green
+# changes or defeating the established EV reservation/pre-emption behaviour.
+Q_LEARNING_MIN_GREEN_TICKS = 5
+Q_LEARNING_ALPHA = 0.20
+Q_LEARNING_GAMMA = 0.85
+Q_LEARNING_EPSILON = 0.08
 
 # The slot map is deliberately short.  A two-minute horizon is long enough to
 # form a useful green wave across this 5x5 demo city without allowing a route
@@ -620,6 +637,37 @@ class TrafficLight:
     def preemption_active(self) -> bool:
         return self._override_axis is not None
 
+    def can_accept_q_learning_switch(self) -> bool:
+        """Whether normal traffic control may safely request a phase change.
+
+        The learning policy never gets authority over an EV reservation or a
+        yellow recovery.  It can only end an established ordinary green early,
+        and doing so always enters the matching yellow phase first.
+        """
+        return (
+            self._override_axis is None
+            and self._recovery_axis is None
+            and self.phase in {"NS_GREEN", "EW_GREEN"}
+            and self.ticks_in_phase >= Q_LEARNING_MIN_GREEN_TICKS
+        )
+
+    def request_q_learning_switch(self) -> bool:
+        """Safely turn an ordinary green into its existing yellow clearance.
+
+        ``False`` means the request was rejected because an EV override,
+        recovery yellow, or minimum-green safety rule owns the controller.
+        There is intentionally no method that lets the learner directly force
+        a green phase.
+        """
+        if not self.can_accept_q_learning_switch():
+            return False
+        # Green index 0 (N/S) advances to yellow index 1; green index 2 (E/W)
+        # advances to yellow index 3.  The normal state machine subsequently
+        # progresses to the opposite green after its configured clearance.
+        self.phase_index = (self.phase_index + 1) % len(PHASE_SEQUENCE)
+        self.ticks_in_phase = 0
+        return True
+
     def _advance_normal_cycle(self) -> None:
         """Advance the ordinary NS/yellow/EW/yellow state machine once."""
         self.ticks_in_phase += 1
@@ -672,6 +720,103 @@ class TrafficLight:
         self._advance_normal_cycle()
 
 
+class QLearningSignalAgent:
+    """Small in-memory Q-learning policy for one ordinary signal controller.
+
+    The legacy simulator stores one aggregate queue length per intersection,
+    rather than lane-level queues.  ``axis_queue_estimates`` below therefore
+    forms a stable N/S and E/W demand proxy from the local queue and the
+    corresponding neighbouring queues.  The learner is intentionally
+    ephemeral: its table is recreated on every process start and has no MQTT
+    side effects beyond additive telemetry fields.
+    """
+
+    HOLD = 0
+    SWITCH = 1
+    ACTION_LABELS = {HOLD: "HOLD", SWITCH: "SWITCH"}
+
+    def __init__(
+        self,
+        *,
+        alpha: float = Q_LEARNING_ALPHA,
+        gamma: float = Q_LEARNING_GAMMA,
+        epsilon: float = Q_LEARNING_EPSILON,
+    ) -> None:
+        self.alpha = alpha
+        self.gamma = gamma
+        self.epsilon = epsilon
+        # Each discrete (N/S demand, E/W demand, active green) state has
+        # Q-values for [maintain current green, request a safe switch].  The
+        # active-green context avoids treating "switch" from N/S as identical
+        # to "switch" from E/W while keeping the table very small (18 rows).
+        self.q_table: dict[tuple[str, str, str], list[float]] = {}
+        self.last_state: tuple[str, str, str] | None = None
+        self.last_action: int | None = None
+        self.last_reward: float | None = None
+        self.update_count = 0
+
+    @staticmethod
+    def queue_bin(queue_length: int) -> str:
+        """Compress a 0..40 axis demand into Low/Medium/High."""
+        if queue_length <= 13:
+            return "LOW"
+        if queue_length <= 26:
+            return "MEDIUM"
+        return "HIGH"
+
+    def state_for(
+        self, ns_queue: int, ew_queue: int, active_axis: str
+    ) -> tuple[str, str, str]:
+        if active_axis not in {"NS", "EW"}:
+            raise ValueError("active_axis must be NS or EW")
+        return (self.queue_bin(ns_queue), self.queue_bin(ew_queue), active_axis)
+
+    def q_values(self, state: tuple[str, str, str]) -> list[float]:
+        """Initialise and return the two-action Q row for ``state``."""
+        return self.q_table.setdefault(state, [0.0, 0.0])
+
+    def choose_action(self, state: tuple[str, str, str], rng: random.Random) -> int:
+        """Select hold/switch via epsilon-greedy exploration."""
+        values = self.q_values(state)
+        if rng.random() < self.epsilon:
+            return rng.randrange(2)
+        # ``HOLD`` wins an exact tie, which makes a fresh simulator naturally
+        # conservative while epsilon still explores phase switching.
+        return self.HOLD if values[self.HOLD] >= values[self.SWITCH] else self.SWITCH
+
+    def update(
+        self,
+        state: tuple[str, str, str],
+        action: int,
+        reward: float,
+        next_state: tuple[str, str, str],
+    ) -> None:
+        """Apply the standard Bellman Q-learning update in place."""
+        values = self.q_values(state)
+        next_best = max(self.q_values(next_state))
+        target = reward + (self.gamma * next_best)
+        values[action] += self.alpha * (target - values[action])
+        self.last_state = next_state
+        self.last_action = action
+        self.last_reward = reward
+        self.update_count += 1
+
+    @property
+    def state_label(self) -> str | None:
+        if self.last_state is None:
+            return None
+        return (
+            f"NS_{self.last_state[0]}|EW_{self.last_state[1]}"
+            f"|GREEN_{self.last_state[2]}"
+        )
+
+    @property
+    def action_label(self) -> str | None:
+        if self.last_action is None:
+            return None
+        return self.ACTION_LABELS[self.last_action]
+
+
 def build_adjacency_map() -> dict[int, dict[str, list[int]]]:
     """Return 5x5-grid neighbours grouped by permitted movement direction."""
     adjacency: dict[int, dict[str, list[int]]] = {}
@@ -703,12 +848,51 @@ def build_traffic_lights(rng: random.Random) -> dict[int, TrafficLight]:
     return lights
 
 
+def build_q_learning_agents() -> dict[int, QLearningSignalAgent]:
+    """Create one non-persistent learner for each intersection controller."""
+    return {node: QLearningSignalAgent() for node in range(NODE_COUNT)}
+
+
+def axis_queue_estimates(
+    node: int,
+    queues: list[int],
+    adjacency: dict[int, dict[str, list[int]]],
+) -> tuple[int, int]:
+    """Estimate N/S and E/W demand without changing legacy queue semantics.
+
+    The simulator's queue vector is intentionally aggregate, so it does not
+    know an individual vehicle's intended turning direction.  For Q-learning
+    only, half of a node's own queue is paired with the mean queued demand of
+    its neighbours on each axis.  Each estimate stays within the established
+    0..40 capacity range and does not alter vehicle transfers or telemetry
+    queue lengths.
+    """
+
+    def estimate(axis: str) -> int:
+        neighbours = adjacency[node][axis]
+        neighbouring_demand = (
+            round(sum(queues[neighbour] for neighbour in neighbours) / len(neighbours))
+            if neighbours
+            else queues[node]
+        )
+        return max(
+            0,
+            min(
+                MAX_QUEUE_LENGTH,
+                round((queues[node] * 0.5) + (neighbouring_demand * 0.5)),
+            ),
+        )
+
+    return estimate("NS"), estimate("EW")
+
+
 def simulate_network_step(
     queues: list[int],
     adjacency: dict[int, dict[str, list[int]]],
     traffic_lights: dict[int, TrafficLight],
     rng: random.Random,
     reservation_manager: ReservationManager | None = None,
+    q_learning_agents: dict[int, QLearningSignalAgent] | None = None,
     *,
     current_time: int | None = None,
 ) -> list[int]:
@@ -736,6 +920,28 @@ def simulate_network_step(
     for node, light in traffic_lights.items():
         light.advance(active_reservations.get(node), current_time=now)
 
+    # The learner observes only ordinary green phases.  EV reservation windows
+    # and post-reservation yellow recovery remain hard controller constraints;
+    # a rejected Q-learning switch is recorded as HOLD so the learner is never
+    # rewarded or penalised for an action it was not allowed to execute.
+    q_learning_decisions: dict[int, tuple[tuple[str, str, str], int]] = {}
+    if q_learning_agents is not None:
+        for node, learner in q_learning_agents.items():
+            ns_queue, ew_queue = axis_queue_estimates(node, queues, adjacency)
+            current_axis = traffic_lights[node].normal_permitted_direction
+            # Every ordinary/yellow state has an active direction, including
+            # the yellow clearance that belongs to the prior green phase.
+            assert current_axis in {"NS", "EW"}
+            state = learner.state_for(ns_queue, ew_queue, current_axis)
+            learner.last_state = state
+            light = traffic_lights[node]
+            if node in active_reservations or not light.can_accept_q_learning_switch():
+                continue
+            action = learner.choose_action(state, rng)
+            if action == QLearningSignalAgent.SWITCH and not light.request_q_learning_switch():
+                action = QLearningSignalAgent.HOLD
+            q_learning_decisions[node] = (state, action)
+
     next_queues = queues.copy()
     for node, queue_length in enumerate(queues):
         light = traffic_lights[node]
@@ -753,10 +959,28 @@ def simulate_network_step(
     # Preserve the original local stochastic source/sink noise exactly: it is
     # applied only after all traffic-light-controlled transfers are complete.
     local_source = [rng.randint(-2, 3) for _ in range(NODE_COUNT)]
-    return [
+    final_queues = [
         max(0, min(MAX_QUEUE_LENGTH, queue + local_source[node]))
         for node, queue in enumerate(next_queues)
     ]
+
+    # A completed ordinary control action receives the observed post-step
+    # reward.  This is the requested negative local queue objective; it avoids
+    # changing the established simulator's traffic-flow accounting.
+    if q_learning_agents is not None:
+        for node, (state, action) in q_learning_decisions.items():
+            learner = q_learning_agents[node]
+            ns_queue, ew_queue = axis_queue_estimates(node, final_queues, adjacency)
+            next_axis = traffic_lights[node].normal_permitted_direction
+            assert next_axis in {"NS", "EW"}
+            learner.update(
+                state,
+                action,
+                reward=-float(final_queues[node]),
+                next_state=learner.state_for(ns_queue, ew_queue, next_axis),
+            )
+
+    return final_queues
 
 
 def build_mock_model() -> RandomForestRegressor:
@@ -788,6 +1012,7 @@ def build_traffic_payload(
     simulation_tick: int,
     generated_at: float,
     reservation_manager: ReservationManager | None = None,
+    q_learning_agents: dict[int, QLearningSignalAgent] | None = None,
 ) -> list[dict[str, object]]:
     """Build the full grid snapshot used for both MQTT and terminal logging."""
     active_reservations = (
@@ -832,6 +1057,30 @@ def build_traffic_payload(
                 traffic_lights[node].normal_permitted_direction
                 if traffic_lights[node].preemption_active
                 else None
+            ),
+            # Q-learning telemetry is additive and deliberately lightweight.
+            # The traffic queue, signal, reservation and existing MQTT fields
+            # retain their exact semantics for current backend consumers.
+            "q_learning_enabled": q_learning_agents is not None,
+            "q_learning_state": (
+                q_learning_agents[node].state_label
+                if q_learning_agents is not None and node in q_learning_agents
+                else None
+            ),
+            "q_learning_last_action": (
+                q_learning_agents[node].action_label
+                if q_learning_agents is not None and node in q_learning_agents
+                else None
+            ),
+            "q_learning_last_reward": (
+                q_learning_agents[node].last_reward
+                if q_learning_agents is not None and node in q_learning_agents
+                else None
+            ),
+            "q_learning_updates": (
+                q_learning_agents[node].update_count
+                if q_learning_agents is not None and node in q_learning_agents
+                else 0
             ),
             "reservation_control_ready": CONTROL_SUBSCRIPTIONS_READY.is_set(),
             "simulation_tick": simulation_tick,
@@ -1177,6 +1426,7 @@ def main() -> None:
     rng = random.Random()
     adjacency = build_adjacency_map()
     traffic_lights = build_traffic_lights(rng)
+    q_learning_agents = build_q_learning_agents() if Q_LEARNING_ENABLED else None
     queues = [rng.randint(0, 12) for _ in range(NODE_COUNT)]
     simulation_tick = 0
     last_publish = 0.0
@@ -1186,10 +1436,16 @@ def main() -> None:
         if SIMULATION_LOG_INTERVAL_TICKS == 0
         else f"tick 1 and every {SIMULATION_LOG_INTERVAL_TICKS} tick(s)"
     )
+    q_learning_status = (
+        "enabled (in-memory, safety-gated normal-phase optimisation). "
+        if Q_LEARNING_ENABLED
+        else "disabled (set Q_LEARNING_ENABLED=1 to opt in). "
+    )
     print(
         "Starting 5x5 intersection simulation. "
         f"Grid stream logs: {log_schedule}; JSON logging: {'on' if SIMULATION_LOG_JSON else 'off'}. "
         f"EV reservation horizon: {RESERVATION_HORIZON_SECONDS}s. "
+        f"Q-learning: {q_learning_status}"
         "Press Ctrl+C to stop.",
         flush=True,
     )
@@ -1204,6 +1460,7 @@ def main() -> None:
             traffic_lights,
             rng,
             reservation_manager,
+            q_learning_agents,
             current_time=wall_clock_second,
         )
         simulation_tick += 1
@@ -1224,6 +1481,7 @@ def main() -> None:
                 simulation_tick,
                 generated_at,
                 reservation_manager,
+                q_learning_agents,
             )
 
         if log_due:

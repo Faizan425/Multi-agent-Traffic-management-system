@@ -11,6 +11,22 @@
   --metric-font: 'Roboto Mono', 'Cascadia Mono', Consolas, monospace;
 }
 
+/* The dashboard owns this attribute, so the token swap affects both the admin
+   and driver workspaces without duplicating either layout or behaviour. */
+.app-theme-root[data-theme='light'],
+.dashboard-shell[data-theme='light'],
+.dashboard-loading[data-theme='light'] {
+  --slate-950: #F3F7FB;
+  --slate-900: #FFFFFF;
+  --slate-800: #C7D4E3;
+  --slate-700: #94A3B8;
+  --slate-400: #475569;
+  --clear: #16803D;
+  --moderate: #A85F00;
+  --severe: #C23B32;
+  --priority: #007C91;
+}
+
 .auth-page {
   align-items: center;
   background:
@@ -42,6 +58,13 @@
   min-height: 100vh;
 }
 
+.dashboard-shell[data-theme='light'] {
+  background:
+    radial-gradient(circle at 8% -10%, rgba(0, 124, 145, 0.11), transparent 34rem),
+    radial-gradient(circle at 96% 5%, rgba(22, 128, 61, 0.08), transparent 26rem),
+    var(--slate-950);
+}
+
 .dashboard-loading {
   align-items: center;
   background: var(--slate-950);
@@ -54,6 +77,22 @@
   backdrop-filter: blur(14px);
   background: rgba(15, 23, 42, 0.9) !important;
   border-bottom: 1px solid var(--slate-800);
+}
+
+.dashboard-shell[data-theme='light'] .dashboard-appbar {
+  background: rgba(255, 255, 255, 0.9) !important;
+}
+
+.theme-mode-control {
+  margin: 0 12px 0 0 !important;
+}
+
+.theme-mode-control .MuiFormControlLabel-label {
+  font-family: var(--metric-font);
+  font-size: 0.74rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .command-eyebrow {
@@ -87,6 +126,7 @@
 .route-history-panel,
 .status-metric,
 .reservation-stream-panel,
+.civilian-routing-panel,
 .command-sidebar-card,
 .driver-command-header {
   background: var(--slate-900) !important;
@@ -203,6 +243,92 @@
   border-radius: 8px;
   line-height: 1.55 !important;
   padding: 15px;
+}
+
+.civilian-routing-panel {
+  background:
+    linear-gradient(135deg, rgba(0, 229, 255, 0.08), transparent 52%),
+    var(--slate-900) !important;
+}
+
+.civilian-routing-panel .panel-heading {
+  border-bottom: 1px solid rgba(0, 229, 255, 0.16);
+  padding-bottom: 15px;
+}
+
+.civilian-routing-form {
+  display: grid;
+  gap: 12px;
+  padding: 0 16px 16px;
+}
+
+.civilian-routing-action {
+  background: #0E7490 !important;
+  color: #ECFEFF !important;
+  font-weight: 800 !important;
+  min-height: 42px;
+}
+
+.civilian-routing-action:hover {
+  background: #0891B2 !important;
+}
+
+.signal-learning-status {
+  background: rgba(14, 116, 144, 0.08);
+  border-bottom: 1px solid rgba(0, 229, 255, 0.18);
+  border-top: 1px solid rgba(0, 229, 255, 0.18);
+  display: grid;
+  gap: 11px;
+  padding: 14px 16px;
+}
+
+.signal-learning-metrics {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.signal-learning-metrics > div {
+  background: rgba(2, 6, 23, 0.38);
+  border: 1px solid rgba(71, 85, 105, 0.55);
+  border-radius: 6px;
+  min-width: 0;
+  padding: 8px;
+}
+
+.signal-learning-metrics .MuiTypography-caption {
+  display: block;
+  font-size: 0.65rem;
+  line-height: 1.25;
+}
+
+.signal-learning-metrics .metric-text {
+  color: #67E8F9;
+  font-size: 1rem;
+  font-weight: 800;
+  margin-top: 2px;
+}
+
+.civilian-route-result {
+  background: rgba(2, 6, 23, 0.5);
+  border-top: 1px solid rgba(0, 229, 255, 0.2);
+  padding: 16px;
+}
+
+.civilian-route-path {
+  color: #E2E8F0;
+  font-family: var(--metric-font) !important;
+  line-height: 1.6 !important;
+  max-width: 360px;
+  overflow-wrap: anywhere;
+}
+
+.civilian-reservation-note {
+  background: rgba(15, 23, 42, 0.72);
+  border-left: 3px solid #F39C12;
+  display: grid;
+  gap: 4px;
+  padding: 9px 10px;
 }
 
 .graph-legend {
@@ -397,6 +523,64 @@
 .ev-trip-map-label { fill: #06131B; font-family: var(--metric-font); font-size: 3px; font-weight: 900; text-anchor: middle; }
 .ev-trip-map-ambulance { filter: drop-shadow(0 2px 2px rgba(2, 6, 23, 0.75)); }
 
+/* Light-mode surface adjustments for the operational dashboard.  They are
+   visual-only: all telemetry, map pins, route state, and controls are shared
+   with tactical dark mode. */
+.dashboard-shell[data-theme='light'] .status-metric {
+  background: rgba(255, 255, 255, 0.74) !important;
+  border-color: rgba(148, 163, 184, 0.7) !important;
+}
+
+.dashboard-shell[data-theme='light'] .uhi-overlay-control {
+  background:
+    linear-gradient(120deg, rgba(255, 0, 255, 0.07), rgba(220, 20, 60, 0.035)),
+    rgba(255, 255, 255, 0.76) !important;
+}
+
+.dashboard-shell[data-theme='light'] .reservation-stream-entry,
+.dashboard-shell[data-theme='light'] .civilian-route-result,
+.dashboard-shell[data-theme='light'] .civilian-reservation-note,
+.dashboard-shell[data-theme='light'] .next-leg-card {
+  background: rgba(239, 246, 255, 0.88) !important;
+}
+
+.dashboard-shell[data-theme='light'] .signal-learning-metrics > div {
+  background: rgba(255, 255, 255, 0.82);
+  border-color: rgba(148, 163, 184, 0.64);
+}
+
+.dashboard-shell[data-theme='light'] .civilian-route-path {
+  color: #172235;
+}
+
+.dashboard-shell[data-theme='light'] .city-map-leaflet {
+  background: #EAF1F7;
+}
+
+.dashboard-shell[data-theme='light'] .traffic-map-label {
+  background: rgba(255, 255, 255, 0.97);
+  color: #172235;
+}
+
+.dashboard-shell[data-theme='light'] .city-map-leaflet .leaflet-control-attribution {
+  background: rgba(255, 255, 255, 0.88);
+  color: #475569;
+}
+
+.dashboard-shell[data-theme='light'] .city-map-leaflet .leaflet-tile-pane {
+  filter: saturate(0.9) contrast(0.95) brightness(1.03);
+}
+
+.dashboard-shell[data-theme='light'] .ev-trip-map {
+  background:
+    linear-gradient(rgba(148, 163, 184, 0.36) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.36) 1px, transparent 1px),
+    #E8F1F8;
+}
+
+.dashboard-shell[data-theme='light'] .ev-trip-map-road { stroke: rgba(71, 85, 105, 0.54); }
+.dashboard-shell[data-theme='light'] .ev-trip-map-node { fill: #94A3B8; stroke: #FFFFFF; }
+
 @media (max-width: 1380px) {
   .orchestrator-layout { grid-template-columns: minmax(210px, 0.72fr) minmax(0, 1.7fr); }
   /* The reservation/telemetry rail moves to a new row at this breakpoint.
@@ -416,6 +600,8 @@
 
 @media (max-width: 600px) {
   .dashboard-appbar .MuiToolbar-root { min-height: 72px; padding: 0 16px; }
+  .theme-mode-control { margin-right: 0 !important; }
+  .theme-mode-control .MuiFormControlLabel-label { display: none; }
   .command-title-row,
   .driver-command-header { align-items: flex-start; flex-direction: column; }
   .panel-heading,
@@ -425,4 +611,5 @@
   .orchestrator-sidebar .command-sidebar-card { display: block; }
   .orchestrator-sidebar .command-sidebar-card > .MuiStack-root { display: flex; }
   .city-map-canvas { height: 440px; }
+  .signal-learning-metrics { grid-template-columns: 1fr; }
 }

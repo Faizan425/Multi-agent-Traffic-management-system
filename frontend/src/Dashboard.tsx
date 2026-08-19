@@ -39,6 +39,8 @@ import axios from 'axios'
 import api, {
   ACCESS_TOKEN_KEY,
   API_BASE_URL,
+  type CivilianRoutePayload,
+  type CivilianRouteResponse,
   type EnvironmentHeatmapPoint,
   type CurrentUser,
   type RouteCancellationResponse,
@@ -49,6 +51,7 @@ import api, {
   type TrafficSnapshot,
   type TrafficStatus,
 } from './api'
+import type { AppThemeMode } from './theme'
 
 type GraphNode = TrafficNode & { name: string, x: number, y: number, fx: number, fy: number }
 type GraphLink = TrafficEdge
@@ -114,23 +117,28 @@ const EV_SECONDS_PER_ETA_SECOND = Math.max(
   0.01,
   Number(import.meta.env.VITE_EV_SECONDS_PER_ETA_SECOND ?? 1),
 )
+// Mirrors the fixed, request-local capacity configured by the read-only
+// civilian BPR router. It is display-only and cannot affect any route logic.
+const CIVILIAN_BPR_CAPACITY = 40
 const RETRY_REQUEST_DELAY_MS = 1_000
 const STATUS_POLL_MS = 3_000
 type GeoCoordinate = [number, number]
 
 // A geographic reference frame for the existing synthetic 5×5 operations
-// grid. It is intentionally only a map overlay: node IDs, traffic values and
-// route calculation continue to use the simulator's grid topology.
+// grid. These deliberately non-uniform reference points are spread across
+// Central Coimbatore so the map reads as a city network rather than a square
+// lattice. Node IDs, traffic values and route calculation still use the
+// simulator's unchanged 5×5 topology.
 const COIMBATORE_GRID_COORDINATES: GeoCoordinate[] = [
-  [11.0495, 76.9415], [11.0462, 76.9558], [11.0480, 76.9706], [11.0451, 76.9856], [11.0490, 76.9995],
-  [11.0365, 76.9398], [11.0320, 76.9540], [11.0350, 76.9682], [11.0315, 76.9827], [11.0353, 76.9984],
-  [11.0228, 76.9432], [11.0185, 76.9582], [11.0224, 76.9727], [11.0190, 76.9875], [11.0232, 77.0014],
-  [11.0085, 76.9395], [11.0045, 76.9554], [11.0088, 76.9702], [11.0049, 76.9844], [11.0082, 76.9988],
-  [10.9936, 76.9430], [10.9902, 76.9580], [10.9934, 76.9726], [10.9906, 76.9868], [10.9940, 77.0002],
+  [11.0521, 76.9410], [11.0507, 76.9542], [11.0472, 76.9679], [11.0513, 76.9826], [11.0466, 77.0008],
+  [11.0398, 76.9378], [11.0338, 76.9524], [11.0373, 76.9691], [11.0314, 76.9837], [11.0348, 77.0035],
+  [11.0214, 76.9414], [11.0242, 76.9573], [11.0189, 76.9704], [11.0249, 76.9872], [11.0196, 77.0044],
+  [11.0108, 76.9372], [11.0050, 76.9545], [11.0139, 76.9684], [11.0067, 76.9839], [11.0110, 77.0009],
+  [10.9930, 76.9436], [10.9915, 76.9594], [10.9966, 76.9734], [10.9894, 76.9878], [10.9942, 77.0027],
 ]
 const COIMBATORE_BOUNDS: [GeoCoordinate, GeoCoordinate] = [
-  [10.9870, 76.9370],
-  [11.0530, 77.0030],
+  [10.9850, 76.9320],
+  [11.0560, 77.0090],
 ]
 
 function trafficWebSocketUrl(): string {
@@ -153,6 +161,25 @@ function routeErrorMessage(error: unknown): string {
     return error.response?.data?.detail ?? 'Unable to calculate a priority route.'
   }
   return 'Unable to calculate a priority route. Please try again.'
+}
+
+function civilianRouteErrorMessage(error: unknown): string {
+  if (axios.isAxiosError<{ detail?: string }>(error)) {
+    return error.response?.data?.detail ?? 'Unable to calculate a civilian route.'
+  }
+  return error instanceof Error
+    ? error.message
+    : 'Unable to calculate a civilian route. Please try again.'
+}
+
+function normalizeCivilianRoute(payload: CivilianRoutePayload): CivilianRouteResponse {
+  if (Array.isArray(payload)) {
+    return { path: payload }
+  }
+  if (!Array.isArray(payload.path)) {
+    throw new Error('The civilian routing service returned an invalid path.')
+  }
+  return payload
 }
 
 function environmentErrorMessage(error: unknown): string {
@@ -292,7 +319,13 @@ function telemetrySeverity(status: TrafficStatus | null): 'success' | 'warning' 
 }
 
 /** Live, authenticated React interface for administrators and EV drivers. */
-export default function Dashboard() {
+export default function Dashboard({
+  onThemeToggle,
+  themeMode,
+}: {
+  onThemeToggle: () => void
+  themeMode: AppThemeMode
+}) {
   const navigate = useNavigate()
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
   const [traffic, setTraffic] = useState<TrafficSnapshot | null>(null)
@@ -619,7 +652,7 @@ export default function Dashboard() {
 
   if (!currentUser) {
     return (
-      <Box className="dashboard-loading">
+      <Box className="dashboard-loading" data-theme={themeMode}>
         <CircularProgress />
       </Box>
     )
@@ -634,7 +667,7 @@ export default function Dashboard() {
       : 'EV driver'
 
   return (
-    <Box className="dashboard-shell">
+    <Box className="dashboard-shell" data-theme={themeMode}>
       <AppBar className="dashboard-appbar" color="transparent" elevation={0} position="static">
         <Toolbar>
           <Box sx={{ flexGrow: 1 }}>
@@ -651,6 +684,18 @@ export default function Dashboard() {
             size="small"
             sx={{ mr: 1.5 }}
           />
+          <FormControlLabel
+            className="theme-mode-control"
+            control={(
+              <Switch
+                checked={themeMode === 'dark'}
+                color="primary"
+                onChange={() => onThemeToggle()}
+                slotProps={{ input: { 'aria-label': 'Toggle light and dark dashboard theme' } }}
+              />
+            )}
+            label={themeMode === 'dark' ? 'Dark' : 'Light'}
+          />
           <Button color="inherit" onClick={logout}>Sign out</Button>
         </Toolbar>
       </AppBar>
@@ -659,9 +704,10 @@ export default function Dashboard() {
         {isAdmin ? (
           <AdminDashboard
             congestionTotals={congestionTotals}
-          graphData={graphData}
-          trafficHistory={trafficHistory}
-          traffic={traffic}
+            graphData={graphData}
+            themeMode={themeMode}
+            trafficHistory={trafficHistory}
+            traffic={traffic}
             trafficStatus={trafficStatus}
           />
         ) : (
@@ -857,15 +903,221 @@ function ReservationStream({ nodes }: { nodes: TrafficNode[] }) {
   )
 }
 
+/**
+ * A read-only mobility planning tool for the operations team.  It deliberately
+ * uses a separate civilian endpoint, so querying a route never creates,
+ * changes, or cancels an emergency-vehicle signal reservation.
+ */
+function SmartMobilityPanel({
+  end,
+  error,
+  isRouting,
+  nodes,
+  onEndChange,
+  onStartChange,
+  onSubmit,
+  route,
+  routingUnavailable,
+  start,
+}: {
+  end: number
+  error: string | null
+  isRouting: boolean
+  nodes: TrafficNode[]
+  onEndChange: (node: number) => void
+  onStartChange: (node: number) => void
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void
+  route: CivilianRouteResponse | null
+  routingUnavailable: boolean
+  start: number
+}) {
+  // Keep all result-derived data local to the render.  The only stored value is
+  // the API response itself, avoiding a second, stale filtered copy of it.
+  const avoidedEvNodes = route?.avoided_ev_nodes
+  const reservationNodes = route?.avoided_reservation_nodes
+    ?? route?.reservation_nodes
+    ?? route?.active_reservation_nodes
+  const etaLabel = route?.eta_seconds === undefined || route.eta_seconds === null
+    ? 'ETA not supplied'
+    : `${route.eta_seconds.toFixed(1)}s`
+  // This summary is derived directly from the latest WebSocket snapshot. It
+  // is deliberately not state-managed, so it cannot drift from live traffic.
+  const qLearningSummary = nodes.reduce(
+    (summary, node) => {
+      const updateCount = node.q_learning_updates
+      const hasNodeTelemetry = node.q_learning_enabled !== undefined
+        || updateCount !== undefined
+        || node.q_learning_last_action !== undefined
+      if (hasNodeTelemetry) summary.telemetryAvailable = true
+      if (node.q_learning_enabled) summary.activeControllers += 1
+      if (typeof updateCount === 'number' && Number.isFinite(updateCount)) {
+        summary.totalUpdates += Math.max(0, updateCount)
+      }
+      // A SWITCH action is emitted only after the edge controller's safety
+      // gates accept it; reservation/pre-emption and yellow constraints force
+      // rejected decisions to HOLD instead.
+      if (node.q_learning_enabled && node.q_learning_last_action === 'SWITCH') {
+        summary.latestSafeSwitches += 1
+      }
+      return summary
+    },
+    {
+      activeControllers: 0,
+      latestSafeSwitches: 0,
+      telemetryAvailable: false,
+      totalUpdates: 0,
+    },
+  )
+
+  return (
+    <Paper className="civilian-routing-panel" elevation={0}>
+      <Box className="panel-heading">
+        <Box>
+          <Typography className="command-eyebrow" variant="overline">SMART MOBILITY</Typography>
+          <Typography sx={{ fontWeight: 800 }} variant="h6">Civilian route planner</Typography>
+          <Typography color="text.secondary" variant="body2">
+            Query a non-priority route without changing EV green-wave reservations.
+          </Typography>
+        </Box>
+        <Chip label="READ ONLY" size="small" variant="outlined" />
+      </Box>
+
+      <Box component="form" className="civilian-routing-form" onSubmit={onSubmit}>
+        <FormControl fullWidth size="small">
+          <InputLabel id="civilian-start-label">Start</InputLabel>
+          <Select
+            disabled={isRouting}
+            label="Start"
+            labelId="civilian-start-label"
+            onChange={(event) => onStartChange(Number(event.target.value))}
+            value={start}
+          >
+            {INTERSECTIONS.map((node) => (
+              <MenuItem key={node} value={node}>{nodeDisplayName(node)}</MenuItem>
+            ))}
+          </Select>
+        </FormControl>
+        <FormControl fullWidth size="small">
+          <InputLabel id="civilian-end-label">Destination</InputLabel>
+          <Select
+            disabled={isRouting}
+            label="Destination"
+            labelId="civilian-end-label"
+            onChange={(event) => onEndChange(Number(event.target.value))}
+            value={end}
+          >
+            {INTERSECTIONS.map((node) => (
+              <MenuItem key={node} value={node}>{nodeDisplayName(node)}</MenuItem>
+            ))}
+          </Select>
+        </FormControl>
+        <Button
+          className="civilian-routing-action"
+          disabled={isRouting || routingUnavailable}
+          fullWidth
+          type="submit"
+          variant="contained"
+        >
+          {isRouting ? 'Computing civilian route…' : 'Plan civilian route'}
+        </Button>
+        {routingUnavailable && (
+          <Typography color="text.secondary" variant="caption">
+            Waiting for a fresh city traffic snapshot before calculating a route.
+          </Typography>
+        )}
+        {error && <Alert severity="error">{error}</Alert>}
+      </Box>
+
+      <Box className="signal-learning-status" aria-live="polite">
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+          <Box>
+            <Typography className="command-eyebrow" variant="overline">SIGNAL LEARNING · READ ONLY</Typography>
+            <Typography sx={{ fontWeight: 750 }} variant="body2">Safety-gated Q-learning</Typography>
+          </Box>
+          <Chip
+            color={qLearningSummary.telemetryAvailable && qLearningSummary.activeControllers > 0 ? 'success' : 'default'}
+            label={
+              qLearningSummary.activeControllers > 0
+                ? 'ACTIVE'
+                : qLearningSummary.telemetryAvailable
+                  ? 'DISABLED'
+                  : 'AWAITING EDGE DATA'
+            }
+            size="small"
+            variant="outlined"
+          />
+        </Stack>
+        <Box className="signal-learning-metrics">
+          <Box>
+            <Typography color="text.secondary" variant="caption">Active controllers</Typography>
+            <Typography className="metric-text" variant="body2">{qLearningSummary.activeControllers}</Typography>
+          </Box>
+          <Box>
+            <Typography color="text.secondary" variant="caption">Total updates</Typography>
+            <Typography className="metric-text" variant="body2">{qLearningSummary.totalUpdates.toLocaleString()}</Typography>
+          </Box>
+          <Box>
+            <Typography color="text.secondary" variant="caption">Latest safe switches</Typography>
+            <Typography className="metric-text" variant="body2">{qLearningSummary.latestSafeSwitches}</Typography>
+          </Box>
+        </Box>
+        <Typography color="text.secondary" variant="caption">
+          BPR capacity: {CIVILIAN_BPR_CAPACITY} vehicles/node · EV reservations always retain control.
+        </Typography>
+      </Box>
+
+      {route && (
+        <Stack className="civilian-route-result" spacing={1.25}>
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center', justifyContent: 'space-between' }}>
+            <Box>
+              <Typography className="command-eyebrow" variant="overline">CURRENT CIVILIAN PLAN</Typography>
+              <Typography className="civilian-route-path" variant="body2">
+                {route.path.length ? route.path.map(nodeDisplayName).join('  →  ') : 'No route returned'}
+              </Typography>
+            </Box>
+            <Box sx={{ textAlign: 'right' }}>
+              <Typography className="command-eyebrow" variant="overline">ETA</Typography>
+              <Typography className="metric-text" color="primary.main" sx={{ fontWeight: 900 }} variant="h6">{etaLabel}</Typography>
+            </Box>
+          </Stack>
+
+          {route.traffic_version !== undefined && (
+            <Typography color="text.secondary" variant="caption">
+              Calculated from traffic revision v{route.traffic_version}.
+            </Typography>
+          )}
+
+          {(avoidedEvNodes !== undefined || reservationNodes !== undefined) && (
+            <Box className="civilian-reservation-note">
+              {avoidedEvNodes !== undefined && (
+                <Typography color="text.secondary" variant="caption">
+                  EV-conflict nodes avoided: {avoidedEvNodes.length ? avoidedEvNodes.map(nodeDisplayName).join(', ') : 'none'}.
+                </Typography>
+              )}
+              {reservationNodes !== undefined && (
+                <Typography color="text.secondary" variant="caption">
+                  Reservation-aware nodes: {reservationNodes.length ? reservationNodes.map(nodeDisplayName).join(', ') : 'none'}.
+                </Typography>
+              )}
+            </Box>
+          )}
+        </Stack>
+      )}
+    </Paper>
+  )
+}
+
 function AdminDashboard({
   congestionTotals,
   graphData,
+  themeMode,
   trafficHistory,
   traffic,
   trafficStatus,
 }: {
   congestionTotals: { clear: number; moderate: number; heavy: number; offline: number }
   graphData: { nodes: GraphNode[]; links: GraphLink[] }
+  themeMode: AppThemeMode
   trafficHistory: TrafficHistoryPoint[]
   traffic: TrafficSnapshot | null
   trafficStatus: TrafficStatus | null
@@ -878,6 +1130,11 @@ function AdminDashboard({
   const [heatmapData, setHeatmapData] = useState<EnvironmentHeatmapPoint[]>([])
   const [isHeatmapLoading, setIsHeatmapLoading] = useState(false)
   const [heatmapError, setHeatmapError] = useState<string | null>(null)
+  const [civilianStart, setCivilianStart] = useState(0)
+  const [civilianEnd, setCivilianEnd] = useState(24)
+  const [civilianRoute, setCivilianRoute] = useState<CivilianRouteResponse | null>(null)
+  const [civilianRouteError, setCivilianRouteError] = useState<string | null>(null)
+  const [isCivilianRouting, setIsCivilianRouting] = useState(false)
   const telemetryError = trafficStatus?.ingest_error ?? trafficStatus?.mqtt_error
   const offlineNodes = new Set(traffic?.nodes.filter((node) => node.offline).map((node) => node.id) ?? [])
   const isSelectedNodeOffline = offlineNodes.has(blackoutNode)
@@ -897,6 +1154,9 @@ function AdminDashboard({
     : trafficStatus?.mqtt_connected
       ? 'NOMINAL'
       : 'CONNECTING'
+  const graphCanvasColours = themeMode === 'dark'
+    ? { background: '#0F172A', link: 'rgba(148, 163, 184, 0.52)', outline: '#E2E8F0', text: '#E2E8F0' }
+    : { background: '#EDF3F8', link: 'rgba(71, 85, 105, 0.52)', outline: '#334155', text: '#172235' }
 
   useEffect(() => {
     if (!uhiOverlayEnabled) return undefined
@@ -947,6 +1207,30 @@ function AdminDashboard({
       setBlackoutError(routeErrorMessage(error))
     } finally {
       setIsUpdatingBlackout(false)
+    }
+  }
+
+  const requestCivilianRoute = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setCivilianRouteError(null)
+    if (civilianStart === civilianEnd) {
+      setCivilianRouteError('Choose different start and end intersections.')
+      return
+    }
+
+    setIsCivilianRouting(true)
+    try {
+      // The endpoint intentionally does not create EV reservations.  It is an
+      // administrator-facing mobility query that can route around currently
+      // reserved intersections when the backend supplies that capability.
+      const response = await api.get<CivilianRoutePayload>('/api/route/civilian', {
+        params: { start_node: civilianStart, end_node: civilianEnd },
+      })
+      setCivilianRoute(normalizeCivilianRoute(response.data))
+    } catch (error) {
+      setCivilianRouteError(civilianRouteErrorMessage(error))
+    } finally {
+      setIsCivilianRouting(false)
     }
   }
 
@@ -1041,12 +1325,12 @@ function AdminDashboard({
             <Box className="city-map-canvas">
               {visualizationView === 'graph' ? (
                 <ForceGraph2D
-                  backgroundColor="#0F172A"
+                  backgroundColor={graphCanvasColours.background}
                   cooldownTicks={0}
                   enableNodeDrag={false}
                   graphData={graphData}
                   height={540}
-                  linkColor={() => 'rgba(148, 163, 184, 0.52)'}
+                  linkColor={() => graphCanvasColours.link}
                   linkLabel={(link) => {
                     const edge = link as GraphLink
                     return `Average ${edge.direction ?? 'road'} cost: ${edge.weight.toFixed(1)}s`
@@ -1085,11 +1369,11 @@ function AdminDashboard({
                     context.fillStyle = graphNode.color
                     context.fill()
                     context.lineWidth = 1.4 / globalScale
-                    context.strokeStyle = '#E2E8F0'
+                    context.strokeStyle = graphCanvasColours.outline
                     context.stroke()
                     const fontSize = 11 / globalScale
                     context.font = `${fontSize}px Inter, Roboto, sans-serif`
-                    context.fillStyle = '#E2E8F0'
+                    context.fillStyle = graphCanvasColours.text
                     context.textAlign = 'center'
                     context.textBaseline = 'bottom'
                     context.fillText(graphNode.label, graphNode.x ?? 0, (graphNode.y ?? 0) - radius - (3 / globalScale))
@@ -1118,6 +1402,26 @@ function AdminDashboard({
 
         <Stack className="orchestrator-right" component="aside" spacing={2}>
           <ReservationStream nodes={traffic?.nodes ?? []} />
+          <SmartMobilityPanel
+            end={civilianEnd}
+            error={civilianRouteError}
+            isRouting={isCivilianRouting}
+            nodes={traffic?.nodes ?? []}
+            onEndChange={(node) => {
+              setCivilianEnd(node)
+              setCivilianRoute(null)
+              setCivilianRouteError(null)
+            }}
+            onStartChange={(node) => {
+              setCivilianStart(node)
+              setCivilianRoute(null)
+              setCivilianRouteError(null)
+            }}
+            onSubmit={(event) => { void requestCivilianRoute(event) }}
+            route={civilianRoute}
+            routingUnavailable={!trafficStatus?.traffic_available || Boolean(trafficStatus?.traffic_stale)}
+            start={civilianStart}
+          />
           <Paper className="telemetry-panel" elevation={0}>
             <Box className="panel-heading">
               <Box>

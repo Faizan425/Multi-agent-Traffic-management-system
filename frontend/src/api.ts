@@ -46,6 +46,12 @@ export interface TrafficNode {
   /** Signal state that was paused while an EV green wave is active. */
   preempted_from_phase?: 'NS_GREEN' | 'EW_GREEN' | 'YELLOW' | null | string
   preempted_from_direction?: 'NS' | 'EW' | null | string
+  /** Optional edge-side, safety-gated normal-phase learning telemetry. */
+  q_learning_enabled?: boolean
+  q_learning_state?: string | null
+  q_learning_last_action?: 'HOLD' | 'SWITCH' | string | null
+  q_learning_last_reward?: number | null
+  q_learning_updates?: number
   /** True when the watchdog or an administrator has marked this node unavailable. */
   offline?: boolean
 }
@@ -164,6 +170,23 @@ export interface RouteCancellationResponse {
   cancelled_reservations: number
   status: 'cancelled' | 'cancellation_queued' | string
 }
+
+/**
+ * An optional enriched response for the administrator's civilian route query.
+ * The API may also return a bare ``number[]`` path while that endpoint is being
+ * rolled out, so the dashboard accepts both shapes.
+ */
+export interface CivilianRouteResponse {
+  path: number[]
+  eta_seconds?: number | null
+  avoided_ev_nodes?: number[]
+  avoided_reservation_nodes?: number[]
+  reservation_nodes?: number[]
+  active_reservation_nodes?: number[]
+  traffic_version?: number
+}
+
+export type CivilianRoutePayload = CivilianRouteResponse | number[]
 
 export interface CurrentUser {
   id: number
