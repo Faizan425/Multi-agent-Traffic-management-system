@@ -96,6 +96,19 @@ export interface TrafficStatus {
   ingest_error?: string | null
 }
 
+/**
+ * Physical/environmental reading for one simulated intersection. Coordinates
+ * come from PostGIS while the metrics are calculated from the live queue.
+ */
+export interface EnvironmentHeatmapPoint {
+  node_id: number
+  lat: number
+  lon: number
+  queue_length: number
+  uhi_index: number
+  emission_index: number
+}
+
 export interface RouteSegment {
   from: number
   to: number

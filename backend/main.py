@@ -30,6 +30,8 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from psycopg2 import Error as PsycopgError
+from psycopg2.extras import RealDictCursor
 
 try:
     import paho.mqtt.client as mqtt
@@ -37,6 +39,7 @@ except ImportError:  # Allows a useful health status before dependencies are set
     mqtt = None  # type: ignore[assignment]
 
 from .auth import CurrentUser, decode_access_token, get_current_user, router as auth_router
+from .database import get_db
 
 load_dotenv()
 load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
@@ -1419,6 +1422,17 @@ class RouteCancellationResponse(BaseModel):
     status: str
 
 
+class EnvironmentalHeatmapPoint(BaseModel):
+    """One physical intersection enriched with its live traffic queue."""
+
+    node_id: int = Field(ge=0, lt=NODE_COUNT)
+    lat: float
+    lon: float
+    queue_length: int = Field(ge=0)
+    uhi_index: float = Field(ge=0)
+    emission_index: float = Field(ge=0)
+
+
 def as_node_id(location: int | GridCoordinate) -> int:
     if isinstance(location, int):
         return location
@@ -1713,6 +1727,98 @@ async def traffic_snapshot(
     """HTTP fallback for the administrator monitor."""
     require_admin(current_user)
     return traffic_graph.snapshot()
+
+
+@app.get(
+    "/api/environment/heatmap",
+    response_model=list[EnvironmentalHeatmapPoint],
+)
+async def environmental_heatmap(
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+    db=Depends(get_db),
+) -> list[dict[str, float | int]]:
+    """Return PostGIS locations enriched with the latest live queue telemetry.
+
+    Coordinates remain database-owned because they describe the physical city,
+    while queue lengths remain orchestrator-owned because they arrive through
+    MQTT.  The endpoint deliberately performs no routing or reservation work.
+    """
+    require_admin(current_user)
+
+    # Copy the live values under the existing traffic lock, then release it
+    # before the database request so a slow spatial query cannot delay routing.
+    with traffic_graph.lock:
+        queue_lengths = dict(traffic_graph.queue_lengths)
+
+    try:
+        with db.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    node_id,
+                    ST_Y(geom) AS lat,
+                    ST_X(geom) AS lon
+                FROM spatial_intersections
+                WHERE node_id BETWEEN 0 AND %s
+                ORDER BY node_id;
+                """,
+                (NODE_COUNT - 1,),
+            )
+            coordinate_rows = cursor.fetchall()
+    except PsycopgError as exc:
+        # Missing PostGIS, a missing table, or a temporary spatial-database
+        # outage should not appear as a generic internal server error.
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Environmental heatmap is unavailable: the PostGIS "
+                "spatial_intersections table could not be queried."
+            ),
+        ) from exc
+
+    coordinates: dict[int, tuple[float, float]] = {}
+    try:
+        for row in coordinate_rows:
+            node_id = int(row["node_id"])
+            lat = float(row["lat"])
+            lon = float(row["lon"])
+            if (
+                node_id not in range(NODE_COUNT)
+                or not math.isfinite(lat)
+                or not math.isfinite(lon)
+            ):
+                raise ValueError
+            coordinates[node_id] = (lat, lon)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Environmental heatmap is unavailable: spatial_intersections "
+                "contains invalid GPS coordinate data."
+            ),
+        ) from exc
+
+    missing_nodes = sorted(set(range(NODE_COUNT)) - set(coordinates))
+    if missing_nodes:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Environmental heatmap is unavailable: spatial_intersections "
+                f"is missing GPS coordinates for node IDs {missing_nodes}."
+            ),
+        )
+
+    return [
+        {
+            "node_id": node,
+            "lat": coordinates[node][0],
+            "lon": coordinates[node][1],
+            "queue_length": queue_lengths[node],
+            "uhi_index": round(queue_lengths[node] * 2.5, 1),
+            "emission_index": round(queue_lengths[node] * 1.8, 1),
+        }
+        for node in range(NODE_COUNT)
+    ]
 
 
 @app.post("/api/traffic/nodes/{node}/blackout")

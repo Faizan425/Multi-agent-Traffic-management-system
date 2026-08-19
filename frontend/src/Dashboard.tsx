@@ -14,6 +14,7 @@ import {
   Container,
   Divider,
   FormControl,
+  FormControlLabel,
   Grid,
   InputLabel,
   LinearProgress,
@@ -21,6 +22,7 @@ import {
   Paper,
   Select,
   Stack,
+  Switch,
   Tab,
   Table,
   TableBody,
@@ -37,6 +39,7 @@ import axios from 'axios'
 import api, {
   ACCESS_TOKEN_KEY,
   API_BASE_URL,
+  type EnvironmentHeatmapPoint,
   type CurrentUser,
   type RouteCancellationResponse,
   type RouteResponse,
@@ -150,6 +153,13 @@ function routeErrorMessage(error: unknown): string {
     return error.response?.data?.detail ?? 'Unable to calculate a priority route.'
   }
   return 'Unable to calculate a priority route. Please try again.'
+}
+
+function environmentErrorMessage(error: unknown): string {
+  if (axios.isAxiosError<{ detail?: string }>(error)) {
+    return error.response?.data?.detail ?? 'Unable to load the environmental overlay.'
+  }
+  return 'Unable to load the environmental overlay. Please try again.'
 }
 
 function statusFromSnapshot(snapshot: TrafficSnapshot): TrafficStatus {
@@ -864,6 +874,10 @@ function AdminDashboard({
   const [blackoutNode, setBlackoutNode] = useState(0)
   const [isUpdatingBlackout, setIsUpdatingBlackout] = useState(false)
   const [blackoutError, setBlackoutError] = useState<string | null>(null)
+  const [uhiOverlayEnabled, setUhiOverlayEnabled] = useState(false)
+  const [heatmapData, setHeatmapData] = useState<EnvironmentHeatmapPoint[]>([])
+  const [isHeatmapLoading, setIsHeatmapLoading] = useState(false)
+  const [heatmapError, setHeatmapError] = useState<string | null>(null)
   const telemetryError = trafficStatus?.ingest_error ?? trafficStatus?.mqtt_error
   const offlineNodes = new Set(traffic?.nodes.filter((node) => node.offline).map((node) => node.id) ?? [])
   const isSelectedNodeOffline = offlineNodes.has(blackoutNode)
@@ -883,6 +897,42 @@ function AdminDashboard({
     : trafficStatus?.mqtt_connected
       ? 'NOMINAL'
       : 'CONNECTING'
+
+  useEffect(() => {
+    if (!uhiOverlayEnabled) return undefined
+
+    let active = true
+    const loadEnvironmentalReadings = async () => {
+      setIsHeatmapLoading(true)
+      try {
+        const response = await api.get<EnvironmentHeatmapPoint[]>('/api/environment/heatmap')
+        if (active) {
+          setHeatmapData(response.data)
+          setHeatmapError(null)
+        }
+      } catch (error) {
+        if (active) setHeatmapError(environmentErrorMessage(error))
+      } finally {
+        if (active) setIsHeatmapLoading(false)
+      }
+    }
+
+    void loadEnvironmentalReadings()
+    const timer = window.setInterval(() => { void loadEnvironmentalReadings() }, STATUS_POLL_MS)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [uhiOverlayEnabled])
+
+  // These are intentionally derived on every render from the raw endpoint
+  // response, rather than mirrored in state. It keeps the canvas overlay in
+  // lock-step with the most recently fetched live queue values.
+  const heavyEmitters = uhiOverlayEnabled
+    ? heatmapData.filter((node) => node.uhi_index > 10)
+    : []
+  const peakUhiIndex = Math.max(1, ...heavyEmitters.map((node) => node.uhi_index))
+  const heatmapByNode = new Map(heavyEmitters.map((node) => [node.node_id, node]))
 
   const updateBlackout = async () => {
     setIsUpdatingBlackout(true)
@@ -928,6 +978,28 @@ function AdminDashboard({
               <StatusMetric label="Offline nodes" tone={(trafficStatus?.offline_node_count ?? offlineNodes.size) > 0 ? 'error' : 'success'} value={trafficStatus?.offline_node_count ?? offlineNodes.size} />
               <StatusMetric label="Traffic revision" value={`v${trafficStatus?.traffic_version ?? 0}`} />
             </Stack>
+          </Paper>
+
+          <Paper className="uhi-overlay-control" elevation={0}>
+            <Box>
+              <Typography sx={{ fontWeight: 800 }} variant="subtitle1">Environmental layer</Typography>
+              <Typography color="text.secondary" variant="body2">
+                Queue-derived urban heat and emission pressure.
+              </Typography>
+            </Box>
+            <FormControlLabel
+              className="uhi-overlay-switch"
+              control={<Switch checked={uhiOverlayEnabled} color="primary" onChange={(event) => setUhiOverlayEnabled(event.target.checked)} />}
+              label="Overlay UHI Heatmap"
+              labelPlacement="start"
+              sx={{ justifyContent: 'space-between', m: 0, width: '100%' }}
+            />
+            {uhiOverlayEnabled && (
+              <Typography className="metric-text" color="text.secondary" variant="caption">
+                {isHeatmapLoading ? 'Refreshing environmental readings…' : `${heavyEmitters.length} active heat hotspots`}
+              </Typography>
+            )}
+            {uhiOverlayEnabled && heatmapError && <Alert severity="error">{heatmapError}</Alert>}
           </Paper>
 
           <Paper className="failure-control-panel" elevation={0}>
@@ -983,6 +1055,30 @@ function AdminDashboard({
                   nodeColor={(node) => (node as GraphNode).color}
                   nodeCanvasObject={(node, context, globalScale) => {
                     const graphNode = node as GraphNode
+                    const environmentalReading = heatmapByNode.get(graphNode.id)
+                    if (environmentalReading && !graphNode.offline) {
+                      const intensity = Math.min(1, environmentalReading.uhi_index / peakUhiIndex)
+                      const innerRadius = 4 / globalScale
+                      const outerRadius = (20 + (42 * intensity)) / globalScale
+                      const aura = context.createRadialGradient(
+                        graphNode.x ?? 0,
+                        graphNode.y ?? 0,
+                        innerRadius,
+                        graphNode.x ?? 0,
+                        graphNode.y ?? 0,
+                        outerRadius,
+                      )
+                      aura.addColorStop(0, `rgba(255, 0, 255, ${0.18 + (0.36 * intensity)})`)
+                      aura.addColorStop(0.48, `rgba(220, 20, 60, ${0.13 + (0.25 * intensity)})`)
+                      aura.addColorStop(1, 'rgba(220, 20, 60, 0)')
+                      context.save()
+                      context.globalCompositeOperation = 'screen'
+                      context.fillStyle = aura
+                      context.beginPath()
+                      context.arc(graphNode.x ?? 0, graphNode.y ?? 0, outerRadius, 0, 2 * Math.PI)
+                      context.fill()
+                      context.restore()
+                    }
                     const radius = 6
                     context.beginPath()
                     context.arc(graphNode.x ?? 0, graphNode.y ?? 0, radius, 0, 2 * Math.PI)

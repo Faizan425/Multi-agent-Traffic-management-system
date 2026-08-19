@@ -156,6 +156,30 @@
   padding: 16px;
 }
 
+.uhi-overlay-control {
+  background:
+    linear-gradient(120deg, rgba(255, 0, 255, 0.10), rgba(220, 20, 60, 0.06)),
+    rgba(15, 23, 42, 0.58) !important;
+  border: 1px solid rgba(255, 0, 255, 0.30) !important;
+  border-radius: 12px !important;
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+.uhi-overlay-switch .MuiFormControlLabel-label {
+  font-size: 0.84rem;
+  font-weight: 750;
+}
+
+.uhi-overlay-switch .MuiSwitch-track {
+  background-color: var(--slate-700) !important;
+}
+
+.uhi-overlay-switch .Mui-checked + .MuiSwitch-track {
+  background-color: rgba(0, 229, 255, 0.56) !important;
+}
+
 .reservation-stream-list {
   max-height: 255px;
   overflow-y: auto;
