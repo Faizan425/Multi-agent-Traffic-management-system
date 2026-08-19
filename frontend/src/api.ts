@@ -46,6 +46,8 @@ export interface TrafficNode {
   /** Signal state that was paused while an EV green wave is active. */
   preempted_from_phase?: 'NS_GREEN' | 'EW_GREEN' | 'YELLOW' | null | string
   preempted_from_direction?: 'NS' | 'EW' | null | string
+  /** True when the watchdog or an administrator has marked this node unavailable. */
+  offline?: boolean
 }
 
 export interface TrafficEdge {
@@ -71,6 +73,7 @@ export interface TrafficSnapshot {
   simulation_tick?: number
   traffic_version?: number
   active_preemptions?: number
+  offline_nodes?: number[]
   reservation_control_ready?: boolean
   ingest_error?: string | null
 }
@@ -87,6 +90,8 @@ export interface TrafficStatus {
   simulation_tick?: number | null
   traffic_version: number
   active_preemptions?: number
+  offline_nodes?: number[]
+  offline_node_count?: number
   reservation_control_ready?: boolean
   ingest_error?: string | null
 }

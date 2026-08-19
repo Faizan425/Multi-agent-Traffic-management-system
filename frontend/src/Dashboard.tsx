@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { CircleMarker, MapContainer, Polyline, TileLayer, Tooltip } from 'react-leaflet'
+import L from 'leaflet'
+import ForceGraph2D from 'react-force-graph-2d'
+import { MapContainer, Marker, TileLayer, Tooltip } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import {
   Alert,
@@ -19,12 +21,14 @@ import {
   Paper,
   Select,
   Stack,
+  Tab,
   Table,
   TableBody,
   TableCell,
   TableContainer,
   TableHead,
   TableRow,
+  Tabs,
   Toolbar,
   Typography,
 } from '@mui/material'
@@ -43,10 +47,11 @@ import api, {
   type TrafficStatus,
 } from './api'
 
-type GraphNode = TrafficNode
+type GraphNode = TrafficNode & { name: string, x: number, y: number, fx: number, fy: number }
 type GraphLink = TrafficEdge
 type TripStatus = 'active' | 'arrived' | 'retrying'
 type MotionStage = 'waiting_for_signal' | 'travelling'
+type EmergencyVehicleType = 'ambulance' | 'fire_truck' | 'police_vehicle' | 'rescue_vehicle'
 
 type ActiveTrip = {
   currentLocation: number
@@ -54,6 +59,7 @@ type ActiveTrip = {
   route: RouteResponse
   status: TripStatus
   motionStage: MotionStage
+  vehicleType: EmergencyVehicleType
 }
 
 type RouteHistoryEntry = {
@@ -77,10 +83,17 @@ const INTERSECTIONS = Array.from({ length: 25 }, (_, node) => node)
 const NODE_NAMES = [
   'North Gate', 'North Market', 'University', 'North Park', 'East Gate',
   'West Market', 'Civic Centre', 'Hospital District', 'Museum Row', 'East Market',
-  'River West', 'Central Square', 'Emergency HQ', 'City Hall', 'River East',
+  'River West', 'Central Square', 'Medical HQ', 'City Hall', 'River East',
   'South Market', 'Stadium', 'Tech Park', 'Garden Junction', 'South East',
-  'West Depot', 'Old Town', 'Transit Hub', 'Lakeside', 'South Gate',
+  'West Depot', 'Old Town', 'Transit Hub', 'Lakeside Medical Centre', 'South Gate',
 ] as const
+const HOSPITAL_NODE_IDS = [7, 12, 23] as const
+const EMERGENCY_VEHICLES: { value: EmergencyVehicleType; label: string }[] = [
+  { value: 'ambulance', label: 'Ambulance' },
+  { value: 'fire_truck', label: 'Fire truck' },
+  { value: 'police_vehicle', label: 'Police vehicle' },
+  { value: 'rescue_vehicle', label: 'Rescue vehicle' },
+]
 const MAP_VIEWBOX_WIDTH = 165
 const MAP_VIEWBOX_HEIGHT = 100
 const CITY_GRID_ROADS = INTERSECTIONS.flatMap((node) => {
@@ -106,11 +119,11 @@ type GeoCoordinate = [number, number]
 // grid. It is intentionally only a map overlay: node IDs, traffic values and
 // route calculation continue to use the simulator's grid topology.
 const COIMBATORE_GRID_COORDINATES: GeoCoordinate[] = [
-  [11.0480, 76.9440], [11.0480, 76.9570], [11.0480, 76.9700], [11.0480, 76.9830], [11.0480, 76.9960],
-  [11.0340, 76.9440], [11.0340, 76.9570], [11.0340, 76.9700], [11.0340, 76.9830], [11.0340, 76.9960],
-  [11.0200, 76.9440], [11.0200, 76.9570], [11.0200, 76.9700], [11.0200, 76.9830], [11.0200, 76.9960],
-  [11.0060, 76.9440], [11.0060, 76.9570], [11.0060, 76.9700], [11.0060, 76.9830], [11.0060, 76.9960],
-  [10.9920, 76.9440], [10.9920, 76.9570], [10.9920, 76.9700], [10.9920, 76.9830], [10.9920, 76.9960],
+  [11.0495, 76.9415], [11.0462, 76.9558], [11.0480, 76.9706], [11.0451, 76.9856], [11.0490, 76.9995],
+  [11.0365, 76.9398], [11.0320, 76.9540], [11.0350, 76.9682], [11.0315, 76.9827], [11.0353, 76.9984],
+  [11.0228, 76.9432], [11.0185, 76.9582], [11.0224, 76.9727], [11.0190, 76.9875], [11.0232, 77.0014],
+  [11.0085, 76.9395], [11.0045, 76.9554], [11.0088, 76.9702], [11.0049, 76.9844], [11.0082, 76.9988],
+  [10.9936, 76.9430], [10.9902, 76.9580], [10.9934, 76.9726], [10.9906, 76.9868], [10.9940, 77.0002],
 ]
 const COIMBATORE_BOUNDS: [GeoCoordinate, GeoCoordinate] = [
   [10.9870, 76.9370],
@@ -152,6 +165,8 @@ function statusFromSnapshot(snapshot: TrafficSnapshot): TrafficStatus {
     simulation_tick: snapshot.simulation_tick,
     traffic_version: snapshot.traffic_version ?? 0,
     active_preemptions: snapshot.active_preemptions ?? 0,
+    offline_nodes: snapshot.offline_nodes ?? snapshot.nodes.filter((node) => node.offline).map((node) => node.id),
+    offline_node_count: snapshot.offline_nodes?.length ?? snapshot.nodes.filter((node) => node.offline).length,
     reservation_control_ready: snapshot.reservation_control_ready ?? false,
     ingest_error: snapshot.ingest_error,
   }
@@ -180,6 +195,35 @@ function nodeName(node: number): string {
 
 function nodeDisplayName(node: number): string {
   return `${nodeName(node)} (#${node})`
+}
+
+function emergencyVehicleLabel(vehicleType: EmergencyVehicleType): string {
+  return EMERGENCY_VEHICLES.find((vehicle) => vehicle.value === vehicleType)?.label ?? 'Emergency vehicle'
+}
+
+function emergencyVehicleEmoji(vehicleType: EmergencyVehicleType): string {
+  return {
+    ambulance: '🚑',
+    fire_truck: '🚒',
+    police_vehicle: '🚓',
+    rescue_vehicle: '🚐',
+  }[vehicleType]
+}
+
+function gridDistance(from: number, to: number): number {
+  return Math.abs(Math.floor(from / 5) - Math.floor(to / 5)) + Math.abs((from % 5) - (to % 5))
+}
+
+function nearestHospitalNodes(from: number): number[] {
+  return [...HOSPITAL_NODE_IDS]
+    .filter((node) => node !== from)
+    .sort((first, second) => gridDistance(from, first) - gridDistance(from, second))
+}
+
+function adminGraphCoordinate(node: number): { x: number, y: number } {
+  const row = Math.floor(node / 5)
+  const column = node % 5
+  return { x: (column - 2) * 118, y: (row - 2) * 104 }
 }
 
 function preemptionLabel(node: TrafficNode): string {
@@ -246,6 +290,8 @@ export default function Dashboard() {
   const [socketConnected, setSocketConnected] = useState(false)
   const [start, setStart] = useState(0)
   const [end, setEnd] = useState(24)
+  const [vehicleType, setVehicleType] = useState<EmergencyVehicleType>('ambulance')
+  const [destinationSelected, setDestinationSelected] = useState(false)
   const [routeError, setRouteError] = useState<string | null>(null)
   const [isRouting, setIsRouting] = useState(false)
   const [trip, setTrip] = useState<ActiveTrip | null>(null)
@@ -259,23 +305,27 @@ export default function Dashboard() {
 
   const graphData = useMemo<{ nodes: GraphNode[]; links: GraphLink[] }>(
     () => ({
-      nodes: (traffic?.nodes ?? []).map((node) => ({ ...node })),
+      nodes: (traffic?.nodes ?? []).map((node) => {
+        const position = adminGraphCoordinate(node.id)
+        return { ...node, name: node.label, ...position, fx: position.x, fy: position.y }
+      }),
       links: (traffic?.edges ?? []).map((edge) => ({ ...edge })),
     }),
     [traffic],
   )
 
   const congestionTotals = useMemo(() => {
-    if (!traffic?.traffic_available) return { clear: 0, moderate: 0, heavy: 0 }
+    if (!traffic?.traffic_available) return { clear: 0, moderate: 0, heavy: 0, offline: 0 }
     const nodes = traffic?.nodes ?? []
     return nodes.reduce(
       (totals, node) => {
-        if (node.flush_time >= 18) totals.heavy += 1
+        if (node.offline) totals.offline += 1
+        else if (node.flush_time >= 18) totals.heavy += 1
         else if (node.flush_time >= 10) totals.moderate += 1
         else totals.clear += 1
         return totals
       },
-      { clear: 0, moderate: 0, heavy: 0 },
+      { clear: 0, moderate: 0, heavy: 0, offline: 0 },
     )
   }, [traffic])
 
@@ -459,6 +509,7 @@ export default function Dashboard() {
           route: response.data,
           status: response.data.path.length <= 1 ? 'arrived' : 'active',
           motionStage: motionStageForRoute(response.data),
+          vehicleType: trip.vehicleType,
         })
         setTrafficStatus((previous) => previous && {
           ...previous,
@@ -497,6 +548,10 @@ export default function Dashboard() {
   const submitRoute = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     setRouteError(null)
+    if (!destinationSelected) {
+      setRouteError('Choose a destination before starting the trip.')
+      return
+    }
     if (start === end) {
       setRouteError('Current location and destination must be different.')
       return
@@ -512,6 +567,7 @@ export default function Dashboard() {
         route: response.data,
         status: response.data.path.length <= 1 ? 'arrived' : 'active',
         motionStage: motionStageForRoute(response.data),
+        vehicleType,
       })
       setTrafficStatus((previous) => previous && {
         ...previous,
@@ -537,6 +593,7 @@ export default function Dashboard() {
     setRouteHistory([])
     setRouteError(null)
     setIsReplanning(false)
+    setDestinationSelected(false)
     if (shouldReleaseReservations) {
       // The server identifies the EV from the JWT, so a client cannot cancel
       // another driver's slots. Do not keep a cancelled trip visually active
@@ -590,7 +647,7 @@ export default function Dashboard() {
 
       <Container maxWidth="xl" sx={{ py: { xs: 2, md: 4 } }}>
         {isAdmin ? (
-          <AdminMonitoringView
+          <AdminDashboard
             congestionTotals={congestionTotals}
           graphData={graphData}
           trafficHistory={trafficHistory}
@@ -598,26 +655,33 @@ export default function Dashboard() {
             trafficStatus={trafficStatus}
           />
         ) : (
-          <DriverRoutingView
+          <DriverDashboard
             currentLocation={currentLocation}
+            destinationSelected={destinationSelected}
             end={end}
             isReplanning={isReplanning}
             isRouting={isRouting}
             isTripInProgress={isTripInProgress}
             onCancel={cancelTrip}
-            onEndChange={setEnd}
+            onEndChange={(node) => {
+              setEnd(node)
+              setDestinationSelected(true)
+            }}
             onStartChange={(node) => {
               setStart(node)
+              setDestinationSelected(false)
               setTrip(null)
               setRouteHistory([])
               setRouteError(null)
             }}
             onSubmit={submitRoute}
+            onVehicleTypeChange={setVehicleType}
             routeError={routeError}
             routeHistory={routeHistory}
             start={start}
             trafficStatus={trafficStatus}
             trip={trip}
+            vehicleType={vehicleType}
           />
         )}
       </Container>
@@ -632,9 +696,9 @@ function StatusMetric({ label, value, tone = 'default' }: {
 }) {
   const colours = {
     default: 'text.primary',
-    success: '#15803d',
-    warning: '#b45309',
-    error: '#b91c1c',
+    success: '#2ECC71',
+    warning: '#F39C12',
+    error: '#E74C3C',
   }
   return (
     <Paper className="status-metric" elevation={0}>
@@ -696,8 +760,18 @@ function LiveQueueChart({ samples }: { samples: TrafficHistoryPoint[] }) {
   )
 }
 
-/** Renders the existing simulator graph as vector layers over central Coimbatore. */
-function CoimbatoreTrafficMap({ graphData }: { graphData: { nodes: GraphNode[]; links: GraphLink[] } }) {
+function trafficMapPin(node: TrafficNode): L.DivIcon {
+  const priorityClass = node.preemption_active ? ' traffic-map-pin--priority' : ''
+  return L.divIcon({
+    className: 'traffic-map-pin-wrapper',
+    html: `<span class="traffic-map-pin${priorityClass}" style="--pin-colour:${node.color}"><svg viewBox="0 0 32 42" aria-hidden="true"><path d="M16 1.5C8.8 1.5 3 7.2 3 14.3C3 24 16 39.5 16 39.5S29 24 29 14.3C29 7.2 23.2 1.5 16 1.5Z"/><circle cx="16" cy="14" r="5"/></svg></span>`,
+    iconAnchor: [16, 40],
+    iconSize: [32, 42],
+  })
+}
+
+/** A geographic reference view for the existing synthetic 5×5 simulator grid. */
+function CoimbatoreTrafficMap({ nodes }: { nodes: TrafficNode[] }) {
   return (
     <MapContainer
       attributionControl
@@ -713,173 +787,266 @@ function CoimbatoreTrafficMap({ graphData }: { graphData: { nodes: GraphNode[]; 
         maxZoom={19}
         url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
       />
-      {graphData.links.map((edge, index) => {
-        const source = COIMBATORE_GRID_COORDINATES[edge.source]
-        const target = COIMBATORE_GRID_COORDINATES[edge.target]
-        if (!source || !target) return null
-        return (
-          <Polyline
-            key={`${edge.source}-${edge.target}-${index}`}
-            pathOptions={{ color: '#1e3a8a', opacity: 0.68, weight: 3 }}
-            positions={[source, target]}
-          >
-            <Tooltip className="traffic-map-road-tooltip" sticky>
-              {edge.direction ?? 'Road'} movement · average cost {edge.weight.toFixed(1)}s
-            </Tooltip>
-          </Polyline>
-        )
-      })}
-      {graphData.nodes.map((node) => {
+      {nodes.map((node) => {
         const position = COIMBATORE_GRID_COORDINATES[node.id]
         if (!position) return null
         return (
-          <CircleMarker
-            center={position}
+          <Marker
+            alt={`${node.label}, simulator node ${node.id}`}
+            icon={trafficMapPin(node)}
+            keyboard
+            position={position}
             key={node.id}
-            pathOptions={{
-              color: node.preemption_active ? '#1d4ed8' : '#ffffff',
-              fillColor: node.color,
-              fillOpacity: 1,
-              weight: node.preemption_active ? 4 : 2.5,
-            }}
-            radius={node.preemption_active ? 10 : 8}
           >
-            <Tooltip className="traffic-map-label" direction="top" offset={[0, -8]} permanent>
-              <strong>{node.label}</strong><span>#{node.id} · {node.flush_time.toFixed(1)}s</span>
+            <Tooltip className="traffic-map-label" direction="top" offset={[0, -34]} sticky>
+              <strong>{node.label}</strong>
+              <span>{node.offline ? `Simulator node #${node.id} · OFFLINE` : `Simulator node #${node.id} · queue ${node.queue_length ?? '—'} · flush ${node.flush_time.toFixed(1)}s`}</span>
             </Tooltip>
-          </CircleMarker>
+          </Marker>
         )
       })}
     </MapContainer>
   )
 }
 
-function AdminMonitoringView({
+/** Derived on every render from the live snapshot; no mirrored filter state. */
+function ReservationStream({ nodes }: { nodes: TrafficNode[] }) {
+  const activeReservations = nodes
+    .filter((node) => node.preemption_active)
+    .sort((first, second) => (first.reservation_end_time ?? Infinity) - (second.reservation_end_time ?? Infinity))
+
+  return (
+    <Paper className="reservation-stream-panel" elevation={0}>
+      <Box className="panel-heading">
+        <Box>
+          <Typography sx={{ fontWeight: 800 }} variant="h6">Reservation stream</Typography>
+          <Typography color="text.secondary" variant="body2">Live FCFS signal windows from the orchestrator.</Typography>
+        </Box>
+        <Chip color={activeReservations.length ? 'primary' : 'default'} label={`${activeReservations.length} active`} size="small" />
+      </Box>
+      <Stack className="reservation-stream-list" spacing={1}>
+        {activeReservations.length === 0 ? (
+          <Typography className="reservation-stream-empty" color="text.secondary" variant="body2">
+            No active reservations. Incoming EV requests will appear here as their signal slots activate.
+          </Typography>
+        ) : activeReservations.map((node) => (
+          <Box className="reservation-stream-entry" key={node.id}>
+            <Box>
+              <Typography sx={{ fontWeight: 800 }} variant="body2">{nodeDisplayName(node.id)}</Typography>
+              <Typography color="text.secondary" variant="caption">
+                {node.reservation_ev_id ?? 'EV'} · {preemptionLabel(node)}
+              </Typography>
+            </Box>
+            <Typography className="metric-text" color="primary.main" variant="body2">
+              {node.reservation_remaining_ticks ?? 0}s
+            </Typography>
+          </Box>
+        ))}
+      </Stack>
+    </Paper>
+  )
+}
+
+function AdminDashboard({
   congestionTotals,
   graphData,
   trafficHistory,
   traffic,
   trafficStatus,
 }: {
-  congestionTotals: { clear: number; moderate: number; heavy: number }
+  congestionTotals: { clear: number; moderate: number; heavy: number; offline: number }
   graphData: { nodes: GraphNode[]; links: GraphLink[] }
   trafficHistory: TrafficHistoryPoint[]
   traffic: TrafficSnapshot | null
   trafficStatus: TrafficStatus | null
 }) {
+  const [visualizationView, setVisualizationView] = useState<'graph' | 'map'>('graph')
+  const [blackoutNode, setBlackoutNode] = useState(0)
+  const [isUpdatingBlackout, setIsUpdatingBlackout] = useState(false)
+  const [blackoutError, setBlackoutError] = useState<string | null>(null)
   const telemetryError = trafficStatus?.ingest_error ?? trafficStatus?.mqtt_error
+  const offlineNodes = new Set(traffic?.nodes.filter((node) => node.offline).map((node) => node.id) ?? [])
+  const isSelectedNodeOffline = offlineNodes.has(blackoutNode)
   const staleMessage = !trafficStatus?.traffic_available
     ? 'Waiting for the intersection simulator to publish its first complete 25-node snapshot.'
     : trafficStatus?.traffic_stale
       ? `The latest simulator snapshot is ${formatAge(trafficStatus.traffic_age_seconds)}. Routing is paused until fresh data arrives.`
       : null
+  // These live operational counts intentionally remain derived values rather
+  // than useState-managed filtered lists, preventing view/data drift.
+  const activeReservationNodes = (traffic?.nodes ?? []).filter((node) => node.preemption_active)
+  const activeEvCount = new Set(
+    activeReservationNodes.map((node) => node.reservation_ev_id).filter((evId): evId is string => Boolean(evId)),
+  ).size
+  const systemHealth = trafficStatus?.traffic_stale || offlineNodes.size > 0
+    ? 'DEGRADED'
+    : trafficStatus?.mqtt_connected
+      ? 'NOMINAL'
+      : 'CONNECTING'
+
+  const updateBlackout = async () => {
+    setIsUpdatingBlackout(true)
+    setBlackoutError(null)
+    try {
+      if (isSelectedNodeOffline) {
+        await api.delete(`/api/traffic/nodes/${blackoutNode}/blackout`)
+      } else {
+        await api.post(`/api/traffic/nodes/${blackoutNode}/blackout`)
+      }
+    } catch (error) {
+      setBlackoutError(routeErrorMessage(error))
+    } finally {
+      setIsUpdatingBlackout(false)
+    }
+  }
 
   return (
-    <Stack spacing={3}>
-      <Box>
-        <Typography sx={{ fontWeight: 800, letterSpacing: '-0.03em' }} variant="h4">
-          City network monitor
-        </Typography>
-        <Typography color="text.secondary" sx={{ mt: 0.5 }}>
-          Live signal, queue, and congestion telemetry from the 5×5 intersection grid.
-        </Typography>
+    <Stack className="orchestrator-dashboard" spacing={2.5}>
+      <Box className="command-title-row">
+        <Box>
+          <Typography className="command-eyebrow" variant="overline">SPATIO-TEMPORAL ORCHESTRATOR</Typography>
+          <Typography sx={{ fontWeight: 850, letterSpacing: '-0.04em' }} variant="h4">City network command</Typography>
+          <Typography color="text.secondary" sx={{ mt: 0.5 }}>
+            Live signal state, FCFS reservation windows, and queue pressure across the 5×5 city grid.
+          </Typography>
+        </Box>
+        <Chip color={systemHealth === 'NOMINAL' ? 'success' : systemHealth === 'DEGRADED' ? 'warning' : 'default'} label={`SYSTEM ${systemHealth}`} />
       </Box>
 
       {staleMessage && <Alert severity="warning">{staleMessage}</Alert>}
       {telemetryError && <Alert severity="error">{telemetryError}</Alert>}
 
-      <Grid container spacing={2}>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatusMetric label="MQTT broker" tone={trafficStatus?.mqtt_connected ? 'success' : 'warning'} value={trafficStatus?.mqtt_connected ? 'Connected' : 'Reconnecting'} />
-        </Grid>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatusMetric label="Snapshot age" tone={trafficStatus?.traffic_stale ? 'warning' : 'success'} value={formatAge(trafficStatus?.traffic_age_seconds)} />
-        </Grid>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatusMetric label="Simulation tick" value={trafficStatus?.simulation_tick ?? '—'} />
-        </Grid>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatusMetric label="Traffic revision" value={`v${trafficStatus?.traffic_version ?? 0}`} />
-        </Grid>
-        <Grid size={{ xs: 6, md: 3 }}>
-          <StatusMetric
-            label="EV green waves"
-            tone={(trafficStatus?.active_preemptions ?? 0) > 0 ? 'success' : 'default'}
-            value={trafficStatus?.active_preemptions ?? 0}
-          />
-        </Grid>
-      </Grid>
+      <Box className="orchestrator-layout">
+        <Stack className="orchestrator-sidebar" component="aside" spacing={1.5}>
+          <Paper className="command-sidebar-card" elevation={0}>
+            <Typography className="command-eyebrow" variant="overline">GLOBAL METRICS</Typography>
+            <Stack spacing={1.25} sx={{ mt: 1 }}>
+              <StatusMetric label="Total EVs active" tone={activeEvCount > 0 ? 'success' : 'default'} value={activeEvCount} />
+              <StatusMetric label="System health" tone={systemHealth === 'NOMINAL' ? 'success' : systemHealth === 'DEGRADED' ? 'warning' : 'default'} value={systemHealth} />
+              <StatusMetric label="MQTT broker" tone={trafficStatus?.mqtt_connected ? 'success' : 'warning'} value={trafficStatus?.mqtt_connected ? 'ONLINE' : 'RECONNECTING'} />
+              <StatusMetric label="Snapshot age" tone={trafficStatus?.traffic_stale ? 'warning' : 'success'} value={formatAge(trafficStatus?.traffic_age_seconds)} />
+              <StatusMetric label="Offline nodes" tone={(trafficStatus?.offline_node_count ?? offlineNodes.size) > 0 ? 'error' : 'success'} value={trafficStatus?.offline_node_count ?? offlineNodes.size} />
+              <StatusMetric label="Traffic revision" value={`v${trafficStatus?.traffic_version ?? 0}`} />
+            </Stack>
+          </Paper>
 
-      <LiveQueueChart samples={trafficHistory} />
+          <Paper className="failure-control-panel" elevation={0}>
+            <Box>
+              <Typography sx={{ fontWeight: 800 }} variant="subtitle1">Failure simulation</Typography>
+              <Typography color="text.secondary" variant="body2">Blackout removes a node from live routing.</Typography>
+            </Box>
+            <FormControl fullWidth size="small">
+              <InputLabel id="blackout-node-label">Intersection</InputLabel>
+              <Select label="Intersection" labelId="blackout-node-label" onChange={(event) => setBlackoutNode(Number(event.target.value))} value={blackoutNode}>
+                {INTERSECTIONS.map((node) => (
+                  <MenuItem key={node} value={node}>{nodeDisplayName(node)}{offlineNodes.has(node) ? ' — offline' : ''}</MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+            <Button color={isSelectedNodeOffline ? 'success' : 'error'} disabled={isUpdatingBlackout} onClick={() => { void updateBlackout() }} variant="contained">
+              {isUpdatingBlackout ? 'Updating…' : isSelectedNodeOffline ? 'Restore node' : 'Simulate blackout'}
+            </Button>
+            {blackoutError && <Alert severity="error">{blackoutError}</Alert>}
+          </Paper>
+        </Stack>
 
-      <Grid container spacing={3}>
-        <Grid size={{ xs: 12, lg: 8 }}>
+        <Stack className="orchestrator-main" spacing={2}>
           <Paper className="graph-panel" elevation={0}>
             <Box className="panel-heading">
               <Box>
-                <Typography sx={{ fontWeight: 750 }} variant="h6">Live city map</Typography>
+                <Typography sx={{ fontWeight: 800 }} variant="h6">{visualizationView === 'graph' ? 'Live city graph' : 'Coimbatore location map'}</Typography>
                 <Typography color="text.secondary" variant="body2">
-                  Synthetic live network over a Central Coimbatore reference map. Node colour uses the current STGNN-smoothed queue-flush prediction.
+                  {visualizationView === 'graph' ? 'Topology, congestion, and operational node state.' : 'Simulator locations on a Central Coimbatore reference map.'}
                 </Typography>
               </Box>
-              <Chip label={trafficStatus?.source === 'mqtt' ? 'MQTT source' : 'Waiting for MQTT'} size="small" variant="outlined" />
+              <Chip color={trafficStatus?.source === 'mqtt' ? 'success' : 'default'} label={trafficStatus?.source === 'mqtt' ? 'MQTT LIVE' : 'WAITING FOR MQTT'} size="small" variant="outlined" />
             </Box>
+            <Tabs aria-label="Network visualization view" className="network-view-tabs" onChange={(_event, nextView: 'graph' | 'map') => setVisualizationView(nextView)} value={visualizationView}>
+              <Tab label="Network graph" value="graph" />
+              <Tab label="Location map" value="map" />
+            </Tabs>
             {!traffic && <LinearProgress />}
             <Box className="city-map-canvas">
-              <CoimbatoreTrafficMap graphData={graphData} />
+              {visualizationView === 'graph' ? (
+                <ForceGraph2D
+                  backgroundColor="#0F172A"
+                  cooldownTicks={0}
+                  enableNodeDrag={false}
+                  graphData={graphData}
+                  height={540}
+                  linkColor={() => 'rgba(148, 163, 184, 0.52)'}
+                  linkLabel={(link) => {
+                    const edge = link as GraphLink
+                    return `Average ${edge.direction ?? 'road'} cost: ${edge.weight.toFixed(1)}s`
+                  }}
+                  linkWidth={1.4}
+                  nodeColor={(node) => (node as GraphNode).color}
+                  nodeCanvasObject={(node, context, globalScale) => {
+                    const graphNode = node as GraphNode
+                    const radius = 6
+                    context.beginPath()
+                    context.arc(graphNode.x ?? 0, graphNode.y ?? 0, radius, 0, 2 * Math.PI)
+                    context.fillStyle = graphNode.color
+                    context.fill()
+                    context.lineWidth = 1.4 / globalScale
+                    context.strokeStyle = '#E2E8F0'
+                    context.stroke()
+                    const fontSize = 11 / globalScale
+                    context.font = `${fontSize}px Inter, Roboto, sans-serif`
+                    context.fillStyle = '#E2E8F0'
+                    context.textAlign = 'center'
+                    context.textBaseline = 'bottom'
+                    context.fillText(graphNode.label, graphNode.x ?? 0, (graphNode.y ?? 0) - radius - (3 / globalScale))
+                  }}
+                  nodeCanvasObjectMode={() => 'replace'}
+                  nodeLabel={(node) => {
+                    const trafficNode = node as GraphNode
+                    const signal = trafficNode.light_phase ? `${trafficNode.light_phase}${trafficNode.active_direction ? ` · ${trafficNode.active_direction}` : ''}` : 'Signal unavailable'
+                    const priority = trafficNode.preemption_active ? `\nEV green wave: ${trafficNode.reserved_axis ?? trafficNode.active_direction ?? '—'} (${trafficNode.reservation_remaining_ticks ?? 0}s remaining)` : ''
+                    const availability = trafficNode.offline ? '\nStatus: OFFLINE' : ''
+                    return `${trafficNode.label}\nQueue: ${trafficNode.queue_length ?? '—'} vehicles\nPredicted flush: ${trafficNode.flush_time.toFixed(1)}s\n${signal}${priority}${availability}`
+                  }}
+                  nodeRelSize={6}
+                />
+              ) : <CoimbatoreTrafficMap nodes={traffic?.nodes ?? []} />}
             </Box>
             <Stack className="graph-legend" direction="row" spacing={2}>
-              <LegendItem colour="#22c55e" label={`Clear (${congestionTotals.clear})`} />
-              <LegendItem colour="#f59e0b" label={`Moderate (${congestionTotals.moderate})`} />
-              <LegendItem colour="#ef4444" label={`Heavy (${congestionTotals.heavy})`} />
+              <LegendItem colour="#2ECC71" label={`Clear (${congestionTotals.clear})`} />
+              <LegendItem colour="#F39C12" label={`Moderate (${congestionTotals.moderate})`} />
+              <LegendItem colour="#E74C3C" label={`Severe (${congestionTotals.heavy})`} />
+              <LegendItem colour="#020617" label={`Offline (${congestionTotals.offline})`} />
             </Stack>
           </Paper>
-        </Grid>
+          <LiveQueueChart samples={trafficHistory} />
+        </Stack>
 
-        <Grid size={{ xs: 12, lg: 4 }}>
+        <Stack className="orchestrator-right" component="aside" spacing={2}>
+          <ReservationStream nodes={traffic?.nodes ?? []} />
           <Paper className="telemetry-panel" elevation={0}>
             <Box className="panel-heading">
               <Box>
-                <Typography sx={{ fontWeight: 750 }} variant="h6">Intersection telemetry</Typography>
-                <Typography color="text.secondary" variant="body2">Latest values received by FastAPI.</Typography>
+                <Typography sx={{ fontWeight: 800 }} variant="h6">Intersection telemetry</Typography>
+                <Typography color="text.secondary" variant="body2">Most recent edge readings.</Typography>
               </Box>
             </Box>
-            <TableContainer sx={{ maxHeight: 510 }}>
+            <TableContainer sx={{ maxHeight: 390 }}>
               <Table size="small" stickyHeader>
-                <TableHead>
-                  <TableRow>
-                    <TableCell>Node</TableCell>
-                    <TableCell align="right">Queue</TableCell>
-                    <TableCell align="right">Flush</TableCell>
-                    <TableCell>Signal</TableCell>
-                  </TableRow>
-                </TableHead>
+                <TableHead><TableRow><TableCell>Node</TableCell><TableCell align="right">Queue</TableCell><TableCell align="right">Flush</TableCell><TableCell>Signal</TableCell></TableRow></TableHead>
                 <TableBody>
                   {(traffic?.nodes ?? []).map((node) => (
                     <TableRow hover key={node.id}>
                       <TableCell>{nodeDisplayName(node.id)}</TableCell>
-                      <TableCell align="right">{node.queue_length ?? '—'}</TableCell>
-                      <TableCell align="right">{node.flush_time.toFixed(1)}s</TableCell>
-                      <TableCell>
-                        <Chip
-                          color={node.preemption_active ? 'primary' : node.light_phase === 'YELLOW' ? 'warning' : 'success'}
-                          label={node.preemption_active
-                            ? preemptionLabel(node)
-                            : node.light_phase === 'YELLOW'
-                              ? `Y · ${node.active_direction}`
-                              : node.active_direction ?? '—'}
-                          size="small"
-                          variant="outlined"
-                        />
-                      </TableCell>
+                      <TableCell align="right" className="metric-text">{node.queue_length ?? '—'}</TableCell>
+                      <TableCell align="right" className="metric-text">{node.flush_time.toFixed(1)}s</TableCell>
+                      <TableCell><Chip color={node.offline ? 'error' : node.preemption_active ? 'primary' : node.light_phase === 'YELLOW' ? 'warning' : 'success'} label={node.offline ? 'OFFLINE' : node.preemption_active ? preemptionLabel(node) : node.light_phase === 'YELLOW' ? `Y · ${node.active_direction}` : node.active_direction ?? '—'} size="small" variant="outlined" /></TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
               </Table>
             </TableContainer>
           </Paper>
-        </Grid>
-      </Grid>
+        </Stack>
+      </Box>
     </Stack>
   )
 }
@@ -919,7 +1086,7 @@ function EvTripMap({ trip }: { trip: ActiveTrip }) {
         </Typography>
       </Box>
       <Box
-        aria-label={`Virtual city map: ambulance at ${nodeDisplayName(trip.currentLocation)}`}
+        aria-label={`Virtual city map: ${emergencyVehicleLabel(trip.vehicleType)} at ${nodeDisplayName(trip.currentLocation)}`}
         className="ev-trip-map"
         role="img"
       >
@@ -967,24 +1134,25 @@ function EvTripMap({ trip }: { trip: ActiveTrip }) {
                 to={`${nextPoint.x} ${nextPoint.y}`}
                 type="translate"
               />
-              <text dominantBaseline="central" fontSize="6.5" textAnchor="middle" x="0" y="0">🚑</text>
+              <text dominantBaseline="central" fontSize="6.5" textAnchor="middle" x="0" y="0">{emergencyVehicleEmoji(trip.vehicleType)}</text>
             </g>
           ) : (
             <g className="ev-trip-map-ambulance" transform={`translate(${currentPoint.x} ${currentPoint.y})`}>
-              <text dominantBaseline="central" fontSize="6.5" textAnchor="middle" x="0" y="0">🚑</text>
+              <text dominantBaseline="central" fontSize="6.5" textAnchor="middle" x="0" y="0">{emergencyVehicleEmoji(trip.vehicleType)}</text>
             </g>
           )}
         </svg>
       </Box>
       <Typography color="text.secondary" sx={{ display: 'block', mt: 1 }} variant="caption">
-        Blue route is recalculated at every intersection. The ambulance waits at a signal, then moves along the highlighted next road leg.
+        Blue route is recalculated at every intersection. The selected emergency vehicle waits at a signal, then moves along the highlighted next road leg.
       </Typography>
     </Box>
   )
 }
 
-function DriverRoutingView({
+function DriverDashboard({
   currentLocation,
+  destinationSelected,
   end,
   isReplanning,
   isRouting,
@@ -993,13 +1161,16 @@ function DriverRoutingView({
   onEndChange,
   onStartChange,
   onSubmit,
+  onVehicleTypeChange,
   routeError,
   routeHistory,
   start,
   trafficStatus,
   trip,
+  vehicleType,
 }: {
   currentLocation: number
+  destinationSelected: boolean
   end: number
   isReplanning: boolean
   isRouting: boolean
@@ -1008,11 +1179,13 @@ function DriverRoutingView({
   onEndChange: (node: number) => void
   onStartChange: (node: number) => void
   onSubmit: (event: FormEvent<HTMLFormElement>) => void
+  onVehicleTypeChange: (vehicleType: EmergencyVehicleType) => void
   routeError: string | null
   routeHistory: RouteHistoryEntry[]
   start: number
   trafficStatus: TrafficStatus | null
   trip: ActiveTrip | null
+  vehicleType: EmergencyVehicleType
 }) {
   const upcomingSegment = trip ? latestSegment(trip.route) : undefined
   const upcomingReservation = reservationWindowLabel(upcomingSegment)
@@ -1022,14 +1195,37 @@ function DriverRoutingView({
     0,
   )
   const projectedTripSeconds = completedTripSeconds + (trip?.route.eta_seconds ?? 0)
+  const recommendedHospitals = nearestHospitalNodes(start)
   const telemetryMessage = trafficStatus?.traffic_stale
     ? 'Live traffic is stale. New route requests will resume when the intersection feed is fresh.'
     : !trafficStatus?.reservation_control_ready
       ? 'Live traffic is available, but the intersection reservation controller is still starting. Restart the updated intersection agent if this does not clear.'
-    : `Live routing telemetry: ${trafficStatus?.source ?? 'connecting'} · ${formatAge(trafficStatus?.traffic_age_seconds)}.`
+      : `Live routing telemetry: ${trafficStatus?.source ?? 'connecting'} · ${formatAge(trafficStatus?.traffic_age_seconds)}.`
+  const currentTarget = trip ? trip.destination : destinationSelected ? end : null
+  const liveEta = trip ? `${trip.route.eta_seconds.toFixed(1)}s` : '—'
 
   return (
-    <Grid container spacing={3}>
+    <Stack className="driver-dashboard" spacing={3}>
+      <Paper className="driver-command-header" elevation={0}>
+        <Box>
+          <Typography className="command-eyebrow" variant="overline">EV AGENT · LIVE PRIORITY CONTROL</Typography>
+          <Typography sx={{ fontWeight: 850, letterSpacing: '-0.04em' }} variant="h4">
+            {emergencyVehicleEmoji(vehicleType)} {emergencyVehicleLabel(vehicleType)} navigation
+          </Typography>
+        </Box>
+        <Stack className="driver-command-metrics" direction={{ xs: 'column', sm: 'row' }} spacing={{ xs: 1.5, sm: 4 }}>
+          <Box>
+            <Typography className="command-eyebrow" variant="overline">CURRENT ROUTE TARGET</Typography>
+            <Typography sx={{ fontWeight: 800 }} variant="h6">{currentTarget === null ? 'SELECT DESTINATION' : nodeDisplayName(currentTarget)}</Typography>
+          </Box>
+          <Box>
+            <Typography className="command-eyebrow" variant="overline">LIVE ETA</Typography>
+            <Typography className="driver-live-eta" color="primary.main">{liveEta}</Typography>
+          </Box>
+        </Stack>
+      </Paper>
+
+      <Grid container spacing={3}>
       <Grid size={{ xs: 12, lg: 5 }}>
         <Paper className="route-form-panel" elevation={0}>
           <Typography sx={{ fontWeight: 800 }} variant="h5">Emergency route</Typography>
@@ -1042,6 +1238,20 @@ function DriverRoutingView({
           </Alert>
 
           <Box component="form" onSubmit={onSubmit} sx={{ mt: 2 }}>
+            <FormControl fullWidth margin="normal">
+              <InputLabel id="vehicle-type-label">Emergency vehicle</InputLabel>
+              <Select
+                disabled={isTripInProgress}
+                label="Emergency vehicle"
+                labelId="vehicle-type-label"
+                onChange={(event) => onVehicleTypeChange(event.target.value as EmergencyVehicleType)}
+                value={vehicleType}
+              >
+                {EMERGENCY_VEHICLES.map((vehicle) => (
+                  <MenuItem key={vehicle.value} value={vehicle.value}>{emergencyVehicleEmoji(vehicle.value)} {vehicle.label}</MenuItem>
+                ))}
+              </Select>
+            </FormControl>
             <FormControl fullWidth margin="normal">
               <InputLabel id="start-node-label">Current location</InputLabel>
               <Select
@@ -1061,19 +1271,43 @@ function DriverRoutingView({
                 label="Destination"
                 labelId="end-node-label"
                 onChange={(event) => onEndChange(Number(event.target.value))}
-                value={end}
+                value={destinationSelected ? end : ''}
               >
+                <MenuItem disabled value="">Choose a destination</MenuItem>
                 {INTERSECTIONS.map((node) => <MenuItem key={node} value={node}>{nodeDisplayName(node)}</MenuItem>)}
               </Select>
             </FormControl>
-            <Button disabled={isRouting || isTripInProgress || !trafficStatus?.reservation_control_ready} fullWidth size="large" sx={{ mt: 2 }} type="submit" variant="contained">
+            {!destinationSelected && !isTripInProgress && (
+              <Box sx={{ background: '#f0fdf4', border: '1px solid rgba(22, 163, 74, 0.2)', borderRadius: 2, mt: 1.5, p: 1.5 }}>
+                <Typography sx={{ fontWeight: 700 }} variant="body2">Recommended nearby hospitals</Typography>
+                <Typography color="text.secondary" sx={{ display: 'block', mb: 1, mt: 0.25 }} variant="caption">
+                  Based on the current simulated location. Select one to use it as your destination.
+                </Typography>
+                <Stack direction="row" sx={{ flexWrap: 'wrap', gap: 0.75 }}>
+                  {recommendedHospitals.map((hospital) => (
+                    <Chip
+                      clickable
+                      color="success"
+                      key={hospital}
+                      label={`${nodeDisplayName(hospital)} · ${gridDistance(start, hospital)} junctions`}
+                      onClick={() => onEndChange(hospital)}
+                      size="small"
+                      variant="outlined"
+                    />
+                  ))}
+                </Stack>
+              </Box>
+            )}
+            <Button className="driver-priority-action" disabled={isRouting || isTripInProgress || !destinationSelected || !trafficStatus?.reservation_control_ready} fullWidth size="large" sx={{ mt: 2 }} type="submit" variant="contained">
               {isRouting
-                ? 'Calculating live route…'
+                ? 'CALCULATING LIVE ROUTE…'
                 : isTripInProgress
-                  ? 'Trip in progress'
+                  ? 'TRIP IN PROGRESS'
+                  : !destinationSelected
+                    ? 'CHOOSE A DESTINATION'
                   : !trafficStatus?.reservation_control_ready
-                    ? 'Waiting for signal controller…'
-                    : 'Start emergency trip'}
+                    ? 'WAITING FOR SIGNAL CONTROLLER…'
+                    : 'REQUEST PRIORITY ROUTE'}
             </Button>
             {isTripInProgress && (
               <Button color="inherit" fullWidth onClick={onCancel} sx={{ mt: 1 }} variant="text">
@@ -1101,7 +1335,7 @@ function DriverRoutingView({
 
           {!trip ? (
             <Alert severity="info" sx={{ mt: 3 }}>
-              Choose the ambulance’s current location and destination, then start the trip. The route will be recalculated at every junction.
+              Choose the {emergencyVehicleLabel(vehicleType).toLowerCase()}’s current location and destination, then start the trip. The route will be recalculated at every junction.
             </Alert>
           ) : (
             <Stack spacing={2.5} sx={{ mt: 3 }}>
@@ -1134,11 +1368,11 @@ function DriverRoutingView({
               <EvTripMap trip={trip} />
 
               {upcomingSegment && trip.status !== 'arrived' && (
-                <Paper className="next-leg-card" elevation={0}>
+                <Paper className="next-leg-card driver-next-instruction" elevation={0}>
                   <Typography color="text.secondary" variant="caption">
-                    {trip.motionStage === 'waiting_for_signal' ? 'SIGNAL WAIT' : 'NEXT ROAD LEG'}
+                    {trip.motionStage === 'waiting_for_signal' ? 'SIGNAL WAIT' : 'NEXT IMMEDIATE TURN'}
                   </Typography>
-                  <Typography sx={{ fontWeight: 750, mt: 0.5 }} variant="subtitle1">
+                  <Typography sx={{ fontWeight: 850, mt: 0.5 }} variant="h5">
                     {nodeDisplayName(upcomingSegment.from)} → {nodeDisplayName(upcomingSegment.to)} · {upcomingSegment.direction}
                   </Typography>
                   <Typography color="text.secondary" sx={{ mt: 0.5 }} variant="body2">
@@ -1153,6 +1387,7 @@ function DriverRoutingView({
               )}
 
               <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+                <Chip label={`Vehicle: ${emergencyVehicleEmoji(trip.vehicleType)} ${emergencyVehicleLabel(trip.vehicleType)}`} variant="outlined" />
                 <Chip label={`Traffic revision: v${trip.route.traffic_version ?? '—'}`} variant="outlined" />
                 <Chip label={`Telemetry used: ${formatAge(trip.route.traffic_age_seconds)}`} variant="outlined" />
                 <Chip
@@ -1209,6 +1444,7 @@ function DriverRoutingView({
           </Paper>
         </Grid>
       )}
-    </Grid>
+      </Grid>
+    </Stack>
   )
 }

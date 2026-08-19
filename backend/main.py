@@ -48,9 +48,9 @@ NODE_COUNT = GRID_SIZE * GRID_SIZE
 NODE_NAMES = (
     "North Gate", "North Market", "University", "North Park", "East Gate",
     "West Market", "Civic Centre", "Hospital District", "Museum Row", "East Market",
-    "River West", "Central Square", "Emergency HQ", "City Hall", "River East",
+    "River West", "Central Square", "Medical HQ", "City Hall", "River East",
     "South Market", "Stadium", "Tech Park", "Garden Junction", "South East",
-    "West Depot", "Old Town", "Transit Hub", "Lakeside", "South Gate",
+    "West Depot", "Old Town", "Transit Hub", "Lakeside Medical Centre", "South Gate",
 )
 TRAFFIC_TOPIC = "city/intersections/update"
 RESERVATION_REQUEST_TOPIC = "city/intersections/reserve"
@@ -251,6 +251,14 @@ class TrafficGraphService:
         self.preempted_from_directions: dict[int, str | None] = {
             node: None for node in range(NODE_COUNT)
         }
+        # Per-node heartbeats let the orchestrator isolate one silent
+        # intersection instead of treating the entire city as an opaque feed.
+        self.DEAD_NODE_TIMEOUT = 10.0
+        now = time.time()
+        self.last_seen = {node: now for node in range(NODE_COUNT)}
+        # The admin dashboard can use this set to exercise the exact same
+        # graph-surgery path as a missing edge heartbeat.
+        self.manual_offline_nodes: set[int] = set()
         self.reservation_control_ready = False
         self.predicted_flush_times = {node: 5.0 for node in range(NODE_COUNT)}
         self.last_update_at: float | None = None
@@ -262,6 +270,53 @@ class TrafficGraphService:
         self.ingest_error: str | None = None
         self.source = "awaiting_mqtt"
         self._apply_prediction_locked(torch.from_numpy(self.observed_flush_times.copy()))
+
+    def _dead_nodes_locked(self, now: float | None = None) -> set[int]:
+        """Return manually failed and heartbeat-expired intersections."""
+        current_time = time.time() if now is None else now
+        timed_out_nodes = {
+            node
+            for node, last_seen in self.last_seen.items()
+            if current_time - last_seen > self.DEAD_NODE_TIMEOUT
+        }
+        return timed_out_nodes | self.manual_offline_nodes
+
+    def _prune_dead_nodes(self) -> None:
+        """Make incoming travel into failed intersections impossible.
+
+        The graph remains structurally stable for the simulator and dashboard;
+        A* additionally receives a node-filtered view below.  Storing infinity
+        on the incoming arcs preserves the failure state for diagnostics and
+        any consumer that reads the raw graph weights directly.
+        """
+        for dead_node in self._dead_nodes_locked():
+            for predecessor in self.graph.predecessors(dead_node):
+                edge = self.graph[predecessor][dead_node]
+                edge["weight"] = float("inf")
+                edge["traffic_delay_seconds"] = float("inf")
+                edge["congestion_cost"] = float("inf")
+                edge["signal_delay"] = float("inf")
+
+    def set_manual_offline(self, node: int, offline: bool) -> dict[str, Any]:
+        """Toggle one dashboard-requested black-node simulation safely."""
+        if node not in self.graph:
+            raise ValueError("Intersection IDs must be integers from 0 through 24.")
+        with self.lock:
+            if offline:
+                self.manual_offline_nodes.add(node)
+            else:
+                self.manual_offline_nodes.discard(node)
+                # A restore represents a recovered local heartbeat; the next
+                # MQTT snapshot will subsequently provide its fresh telemetry.
+                self.last_seen[node] = time.time()
+            self._refresh_directed_costs_locked()
+            self._prune_dead_nodes()
+            self.traffic_version += 1
+            return {
+                "node": node,
+                "offline": node in self._dead_nodes_locked(),
+                "offline_nodes": sorted(self._dead_nodes_locked()),
+            }
 
     @staticmethod
     def _fallback_queue_length(flush_time: float) -> int:
@@ -368,6 +423,7 @@ class TrafficGraphService:
             node: round(float(flush_time), 1) for node, flush_time in enumerate(flush_times)
         }
         self._refresh_directed_costs_locked()
+        self._prune_dead_nodes()
 
     def _refresh_directed_costs_locked(self) -> None:
         """Use congestion and current source signal state for every directed road."""
@@ -391,6 +447,7 @@ class TrafficGraphService:
             congestion_cost = 6.0 + source_queue_delay + receiving_penalty
             edge["congestion_cost"] = round(congestion_cost, 1)
             edge["signal_delay"] = round(signal_delay, 1)
+            edge["traffic_delay_seconds"] = round(signal_delay, 1)
             edge["weight"] = round(congestion_cost + signal_delay, 1)
 
     def set_mqtt_status(self, connected: bool, error: str | None = None) -> None:
@@ -405,12 +462,17 @@ class TrafficGraphService:
             self.ingest_error = error
 
     def ingest_snapshot(self, records: list[dict[str, Any]], *, source: str = "mqtt") -> bool:
-        """Atomically validate and apply one complete simulator snapshot.
+        """Atomically validate and merge one simulator snapshot.
+
+        The normal edge agent publishes all 25 nodes together.  Accepting a
+        partial snapshot as well is important for the watchdog: healthy nodes
+        can continue refreshing their heartbeats while one failed intersection
+        naturally expires from ``last_seen``.
 
         Returns ``False`` for a retained QoS-1 redelivery of the same snapshot.
         """
-        if len(records) != NODE_COUNT:
-            raise ValueError(f"traffic snapshot must contain exactly {NODE_COUNT} records")
+        if not records or len(records) > NODE_COUNT:
+            raise ValueError(f"traffic snapshot must contain from 1 through {NODE_COUNT} records")
         incoming_nodes: set[int] = set()
         parsed: dict[
             int,
@@ -433,6 +495,7 @@ class TrafficGraphService:
                     raise ValueError("each traffic record requires numeric node and flush_time") from exc
                 if node not in self.graph or node in incoming_nodes:
                     raise ValueError(f"traffic snapshot contains invalid or duplicate node {node}")
+                self.last_seen[node] = time.time()
                 if not np.isfinite(flush_time) or not 1.0 <= flush_time <= 40.0:
                     raise ValueError(f"node {node} flush_time must be within 1..40")
                 try:
@@ -490,8 +553,6 @@ class TrafficGraphService:
                         source_times.add(generated_at)
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f"node {node} has invalid snapshot metadata") from exc
-            if incoming_nodes != set(range(NODE_COUNT)):
-                raise ValueError("traffic snapshot must contain every node from 0 through 24")
             if len(source_ticks) > 1 or len(source_times) > 1:
                 raise ValueError("all records must have matching simulation_tick and generated_at")
             if len(control_ready_values) > 1:
@@ -534,7 +595,9 @@ class TrafficGraphService:
                 self.reservation_end_times[node] = reservation_end_time
                 self.preempted_from_phases[node] = preempted_from_phase
                 self.preempted_from_directions[node] = preempted_from_direction
-            self.reservation_control_ready = next(iter(control_ready_values), False)
+            self.reservation_control_ready = next(
+                iter(control_ready_values), self.reservation_control_ready
+            )
             self._apply_prediction_locked(torch.from_numpy(self.observed_flush_times.copy()))
             self.last_update_at = time.time()
             self.source_generated_at = incoming_generated_at
@@ -581,6 +644,8 @@ class TrafficGraphService:
     def status(self) -> dict[str, Any]:
         """Return non-sensitive liveness information for any authenticated user."""
         with self.lock:
+            self._prune_dead_nodes()
+            offline_nodes = self._dead_nodes_locked()
             age = self._traffic_age_locked()
             available = self.last_update_at is not None
             stale = not available or age is None or age > TRAFFIC_STALE_AFTER_SECONDS
@@ -591,6 +656,8 @@ class TrafficGraphService:
                 "traffic_stale": stale,
                 "traffic_age_seconds": None if age is None else round(age, 2),
                 "traffic_version": self.traffic_version,
+                "offline_nodes": sorted(offline_nodes),
+                "offline_node_count": len(offline_nodes),
                 "simulation_tick": self.simulation_tick,
                 "active_preemptions": sum(self.preemption_active.values()),
                 "reservation_control_ready": self.reservation_control_ready,
@@ -603,6 +670,8 @@ class TrafficGraphService:
     def snapshot(self) -> dict[str, Any]:
         """Return JSON-safe graph data for the admin WebSocket and fallback API."""
         with self.lock:
+            self._prune_dead_nodes()
+            offline_nodes = self._dead_nodes_locked()
             age = self._traffic_age_locked()
             available = self.last_update_at is not None
             stale = not available or age is None or age > TRAFFIC_STALE_AFTER_SECONDS
@@ -623,10 +692,13 @@ class TrafficGraphService:
                     "reservation_end_time": self.reservation_end_times[node],
                     "preempted_from_phase": self.preempted_from_phases[node],
                     "preempted_from_direction": self.preempted_from_directions[node],
+                    "offline": node in offline_nodes,
                     # A neutral node is more honest than a green one before
                     # the first simulator snapshot has arrived.
                     "color": (
-                        congestion_color(self.predicted_flush_times[node])
+                        "#020617"
+                        if node in offline_nodes
+                        else congestion_color(self.predicted_flush_times[node])
                         if available
                         else "#94a3b8"
                     ),
@@ -636,6 +708,8 @@ class TrafficGraphService:
             edges: list[dict[str, Any]] = []
             for source, destination in self.graph.edges:
                 if source > destination:
+                    continue
+                if source in offline_nodes or destination in offline_nodes:
                     continue
                 forward = self.graph[source][destination]
                 reverse = self.graph[destination][source]
@@ -668,6 +742,7 @@ class TrafficGraphService:
                 "generated_at": self._iso_timestamp(self.source_generated_at),
                 "simulation_tick": self.simulation_tick,
                 "traffic_version": self.traffic_version,
+                "offline_nodes": sorted(offline_nodes),
                 "active_preemptions": sum(self.preemption_active.values()),
                 "reservation_control_ready": self.reservation_control_ready,
                 "ingest_error": self.ingest_error,
@@ -703,6 +778,14 @@ class TrafficGraphService:
                     "'[reservation] Controller ready' message."
                 )
 
+            # Dynamic graph surgery occurs immediately before A*: dead nodes
+            # receive infinite incoming costs and are removed from this route's
+            # graph view so an all-infinite fallback path is never returned.
+            self._prune_dead_nodes()
+            offline_nodes = self._dead_nodes_locked()
+            if start in offline_nodes or end in offline_nodes:
+                raise ValueError("Current location or destination intersection is offline.")
+
             def manhattan_distance(left: int, right: int) -> float:
                 left_row, left_column = divmod(left, GRID_SIZE)
                 right_row, right_column = divmod(right, GRID_SIZE)
@@ -713,6 +796,7 @@ class TrafficGraphService:
                 for node in (excluded_nodes or set())
                 if node in self.graph and node not in {start, end}
             }
+            blocked_nodes |= offline_nodes
             if blocked_nodes:
                 routing_graph = nx.subgraph_view(
                     self.graph,
@@ -721,13 +805,18 @@ class TrafficGraphService:
             else:
                 routing_graph = self.graph
 
-            path = nx.astar_path(
-                routing_graph,
-                start,
-                end,
-                heuristic=manhattan_distance,
-                weight="weight",
-            )
+            try:
+                path = nx.astar_path(
+                    routing_graph,
+                    start,
+                    end,
+                    heuristic=manhattan_distance,
+                    weight="weight",
+                )
+            except nx.NetworkXNoPath as exc:
+                raise nx.NetworkXNoPath(
+                    "No valid path exists (network partitioned)."
+                ) from exc
             segments = [
                 {
                     "from": source,
@@ -1624,6 +1713,32 @@ async def traffic_snapshot(
     """HTTP fallback for the administrator monitor."""
     require_admin(current_user)
     return traffic_graph.snapshot()
+
+
+@app.post("/api/traffic/nodes/{node}/blackout")
+async def simulate_node_blackout(
+    node: int,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Admin-only watchdog exercise: make one intersection unavailable."""
+    require_admin(current_user)
+    try:
+        return traffic_graph.set_manual_offline(node, offline=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.delete("/api/traffic/nodes/{node}/blackout")
+async def restore_node_from_blackout(
+    node: int,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> dict[str, Any]:
+    """Restore a manually blacked-out intersection to normal routing."""
+    require_admin(current_user)
+    try:
+        return traffic_graph.set_manual_offline(node, offline=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.websocket("/ws/traffic")
